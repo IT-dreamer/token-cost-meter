@@ -24,9 +24,8 @@ Hermes' gateway reports live token counters, but the cost side has two gaps:
 - **The counters reset.** They live in the agent process, so quitting Hermes
   zeroes them. Nothing backfills them from the database on restart.
 
-This plugin closes both: a bundled rate table from [models.dev](https://models.dev)
-covers the providers Hermes doesn't price, and a `ctx.storage` ledger keeps the
-history.
+This plugin closes both: a bundled public price snapshot covers routes Hermes
+doesn't price, and a `ctx.storage` ledger keeps the history.
 
 ## Install
 
@@ -84,58 +83,82 @@ used:
 | # | Source | Shown as |
 |---|--------|----------|
 | 1 | The active provider's live catalog pricing | `computed from catalog pricing` |
-| 2 | Rates remembered from an earlier live hit | `cached rates` |
-| 3 | The bundled models.dev table | `estimated from models.dev rates` |
-| 4 | Another provider's rates for the same model id | ⚠ `rates borrowed from <slug>` |
+| 2 | Rates remembered from an earlier live hit on that route | `remembered catalog rates` |
+| 3 | The serving provider's row in the bundled snapshot | `estimated from bundled provider rates` |
+| 4 | The exact model on its publisher's own service | ⚠ `public reference — not your route’s bill` |
+| 5 | No match | `n/a` (the token counts are still recorded) |
 
-Step 4 is a deliberate last resort with a visible warning. Several providers
-list the same model id at different prices (Nous and GitHub Copilot both carry
-`claude-opus-5`, at $4/$20 and $5/$25 per Mtok respectively), so borrowed rates
-are never passed off as your own route's.
-
-If the gateway itself reports a `cost_usd`, that always wins — it is the only
-figure that isn't an estimate.
+Prices are keyed by **provider and model ID**, not model name alone. The fallback
+uses a publisher reference only for an exact version or a documented alias. It
+never substitutes a different model version or an unrelated reseller's quote.
+When the gateway itself reports a cost, that takes priority over the catalog
+estimate.
 
 ### Token streams
 
 Hermes' `CanonicalUsage` defines `prompt = input + cache_read + cache_write`, so
 each stream is billed at its own rate rather than counted twice:
 
-- `input` and `cache_write` → the input rate
-- `cache_read` → the cache rate (falling back to input when a model has none)
+- `input` → the input rate
+- `cache_read` and `cache_write` → their published rates, falling back to the input rate if unavailable
 - `output` → the output rate
 
 ### Cache savings
 
 Savings is what the cached tokens *would* have cost at the full input rate,
-minus what they actually cost at the cache rate. Cache writes bill at the input
-rate either way, so they're neutral and excluded.
+minus what they cost at the cache-read rate. This metric does not subtract
+cache-write fees; those are included in the usage cost when known.
 
-The gateway only sends a rounded `cache_hit_pct` (present only when cache reads
-> 0), not raw cache token counts. The split is recovered as:
+The ledger uses raw cache read/write counters from `session.usage` when present.
+If the gateway only supplies rounded `cache_hit_pct`, that percentage can be
+shown live, but it does not establish a cache split for the ledger. The ledger
+keeps prompt tokens with an unknown split, omits the combined hit rate, and
+does not estimate their charges from token rates.
 
-- raw `cache_read` / `cache_write` sent → exact
-- `prompt > input`, no hit% → the whole gap is cache **writes** (exact)
-- `prompt > input`, hit% present → reads ≈ `prompt × hit%` capped at the gap,
-  the rest are writes (estimated)
-- `prompt == input`, hit% present → input is split by hit% (estimated)
+## Priority platforms and subscription plans
 
-Estimated figures are shown with a `≈` prefix and a note; savings derived from
-them are estimates too.
+The [priority manifest](scripts/priority-platforms.json) selects 20 platforms
+using public traffic samples, developer gateway comparisons, and coding-plan
+adoption proxies. It is **not a market-share ranking**. The rest of the public
+registry is still included. The generated `BILLING_ROUTES` map keeps the source,
+plan terms and conditional model rules; the base rates are in `FALLBACK_RATES`.
+OpenCode Go and Console, Kilo and Vercel are read from their public endpoints,
+in addition to the existing direct OpenRouter and DeepInfra sources. Other
+platforms use the public registry and any explicitly sourced exact overrides.
+
+- OpenCode Go's token rate measures **plan usage value**, not cash paid. For a
+  confirmed Token Harbor route, `mimo-v2.5` uses Token Harbor's own exact quote,
+  never Xiaomi's v2.6 rate. Token Harbor Pass charges can differ from the base
+  token rate displayed.
+- Credit/request quotas, subscription fees and optional overages are not
+  converted to cash from local counters. Plan routes without a USD token
+  quote show no amount rather than `$0`. Per-request context tiers, timed
+  surcharges and variable cache write TTLs require the relevant billing detail;
+  where it is missing, those deltas remain unpriced. A gateway-reported cost
+  still takes precedence. Audio/video, tool fees, taxes and account-wide
+  remaining allowance are not reconstructed by this desktop token ledger.
+- A private or unidentified route never borrows another aggregator's price.
+  Custom OpenCode and Token Harbor routes use the official platform base rate
+  only when the current session catalog identifies the official HTTPS endpoint.
+
+Run the generator with `--report` to see the number of model IDs and base
+quotes per platform. Use `--check` with the same downloaded inputs and date
+to check that the snapshot is reproducible.
 
 ## The ledger
 
-Gateway counters are cumulative per live agent and reset on restart, `/new` and
-`/reset`. The ledger diffs each reading against a per-`session::model` snapshot
-and accumulates only the delta; a counter that moves backwards is read as a
-fresh run and adopted whole. Totals are kept per calendar day (local time, not
-UTC) for 400 calendar days, bucketed by **profile + provider + model** — the same
-model on two routes is two rows.
+Gateway counters are cumulative per live agent. The ledger tracks the ordered
+session stream and starts from zero only at a confirmed agent boundary. A model
+returning later in the same conversation is a new run, not a continuation of
+its old counters. Replays are fenced; ambiguous boundaries or replay gaps can
+leave the ledger incomplete rather than double-counting. Totals are kept for
+400 local calendar days and bucketed by **profile + provider + model**.
 
 **Costs are settled when recorded.** Each delta is priced at that moment with the
-serving provider's rates (resolved with `model.options { session_id }`, so split
-tiles never borrow another session's provider) and the dollars are stored with
-their rate source (`gateway` / `live` / `remembered` / `bundled` / `foreign`).
+provider identified by the usage stream, not the selection returned by
+`model.options`. The catalog supplies rates only. Dollars are stored with
+their rate source (`gateway` / `live` / `remembered` / `bundled` / `official` / `planvalue`;
+older records may use `foreign`).
 A later catalog change never rewrites history. Tokens with no known rate are
 counted separately and the total is shown as `≥`.
 
@@ -147,8 +170,9 @@ The full page exports the ledger as CSV (one row per day × bucket, with the cos
 basis) or copies it as JSON. A failed storage write raises a warning instead of
 being silently dropped.
 
-Intake comes from `message.complete` and `session.usage` events, with a 30s
-sweep of the focused session as a safety net.
+Accounting consumes `session.usage`, `message.complete`, and the gateway’s
+session/stream boundary events. The focused desktop snapshot is display-only.
+Existing ledger amounts are not rewritten when the checkpoint format changes.
 
 Two honest limitations:
 
@@ -161,22 +185,35 @@ anywhere.
 
 ## Refreshing the rate table
 
-The bundled rates are a snapshot taken when the pinned commit was cut. To
-regenerate them from the models.dev catalog Hermes already keeps on disk:
+Run from this checkout (Python 3.9+ and `curl`; no API keys required):
 
 ```bash
 python3 scripts/gen-rates.py
 ```
 
-This rewrites the `FALLBACK_RATES` literal in `desktop/plugin.js` in place.
-(The desktop plugin loader rejects relative imports, so the table can't live in
-its own module.) Currently ships ~1130 models across 21 providers.
+It fetches [models.dev’s public catalog](https://models.dev/api.json?type=all)
+without a provider whitelist, using the [OpenRouter Models API](https://openrouter.ai/api/v1/models)
+and [DeepInfra model catalog](https://api.deepinfra.com/models/list) over models.dev
+for IDs in those two feeds. It records the snapshot date and prints the number
+of priced provider/model pairs. Download or validation failures leave the previous
+snapshot intact. For an offline replay, see `python3 scripts/gen-rates.py --help`.
+The plugin does not fetch these public feeds at runtime.
+
+[DeepSeek’s official pricing](https://api-docs.deepseek.com/quick_start/pricing/)
+identifies API ID `deepseek-flash` as `DeepSeek-V4.1-Flash-1214`.
+Its Flash reference is **$0.15 input / $0.60 output / $0.003 cached input** per
+million tokens off-peak, and **$0.30 / $1.20 / $0.006** at peak. Both tiers and
+the documented aliases are recorded in [scripts/deepseek-pricing.json](scripts/deepseek-pricing.json).
+The bundled estimate uses the **off-peak** baseline; it does not infer which
+pricing window a request used. If the upstream version or base rates change,
+recheck the official page and update the verified data before regenerating.
 
 ## Accuracy
 
-These are **estimates**, not billing data. Catalog `$/Mtok` rates are list
-prices; subscription routes bill a flat monthly fee regardless of what this
-shows. Read a Copilot figure as "what this would have cost at API list price".
+These are **estimates**, not billing data. The snapshot represents public base
+token rates in USD, not every negotiated price, account plan, service tier,
+long-context surcharge, or per-call/tool/image fee. A publisher reference across
+providers is not a claim about what your private gateway or subscription charged.
 
 ## License
 
