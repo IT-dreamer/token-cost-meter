@@ -1,0 +1,25 @@
+{
+  "source": "https://api-docs.deepseek.com/quick_start/pricing/",
+  "flash_release": "https://api-docs.deepseek.com/news/news260910/",
+  "changelog": "https://api-docs.deepseek.com/updates/",
+  "verified_utc": "2026-12-30",
+  "unit": "USD per million tokens, in order: input (cache miss), output, input (cache hit)",
+  "peak_schedule": "Mon–Fri 01:00–04:00 and 06:00–10:00 UTC, excluding Chinese public holidays. Estimates use off-peak base rates.",
+  "models": {
+    "deepseek-flash": {
+      "canonical_id": "deepseek/deepseek-v4.1-flash-1214",
+      "reference_ids": [
+        "deepseek/deepseek-flash",
+        "deepseek/deepseek-v4.1-flash"
+      ],
+      "off_peak": [0.15, 0.60, 0.003],
+      "peak": [0.30, 1.20, 0.006]
+    },
+    "deepseek-v4-pro": {
+      "canonical_id": "deepseek/deepseek-v4-pro-0813",
+      "reference_ids": ["deepseek/deepseek-v4-pro"],
+      "off_peak": [0.66, 1.98, 0.022],
+      "peak": [1.32, 3.96, 0.044]
+    }
+  }
+}

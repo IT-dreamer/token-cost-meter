@@ -1,0 +1,54 @@
+{
+  "coverageSources": [
+    "https://benchleader.com/usage",
+    "https://huggingface.co/blog/stimi/best-ai-api-aggregators-2026",
+    "https://codeai.sh/guides/open-model-coding-plans"
+  ],
+  "platforms": [
+    {"name":"OpenRouter","routes":["openrouter"],"source":"https://openrouter.ai/docs/api/api-reference/models/get-models"},
+    {"name":"OpenCode","routes":["opencode-go","opencode"],"source":"https://opencode.ai/docs/console/go/"},
+    {"name":"Token Harbor","routes":["tokenharbor"],"source":"https://tokenharbor.ai/models"},
+    {"name":"Vercel AI Gateway","routes":["vercel"],"source":"https://vercel.com/docs/ai-gateway/models-and-providers"},
+    {"name":"Kilo Gateway","routes":["kilo"],"source":"https://kilo.ai/docs/gateway"},
+    {"name":"Amazon Bedrock","routes":["amazon-bedrock"],"source":"https://aws.amazon.com/bedrock/pricing/"},
+    {"name":"Azure AI Foundry","routes":["azure","azure-cognitive-services"],"source":"https://azure.microsoft.com/en-us/pricing/details/ai-foundry/"},
+    {"name":"Together AI","routes":["togetherai"],"source":"https://www.together.ai/pricing"},
+    {"name":"Fireworks AI","routes":["fireworks-ai"],"source":"https://fireworks.ai/pricing"},
+    {"name":"DeepInfra","routes":["deepinfra"],"source":"https://deepinfra.com/pricing"},
+    {"name":"GroqCloud","routes":["groq"],"source":"https://groq.com/pricing"},
+    {"name":"Novita AI","routes":["novita-ai"],"source":"https://novita.ai/pricing"},
+    {"name":"SiliconFlow","routes":["siliconflow","siliconflow-cn"],"source":"https://www.siliconflow.com/pricing"},
+    {"name":"302.AI","routes":["302ai"],"source":"https://302.ai/pricing/"},
+    {"name":"Chutes","routes":["chutes"],"source":"https://chutes.ai/pricing"},
+    {"name":"Alibaba Cloud Model Studio","routes":["alibaba","alibaba-cn","alibaba-token-plan","alibaba-token-plan-cn","alibaba-coding-plan","alibaba-coding-plan-cn"],"source":"https://www.alibabacloud.com/help/en/model-studio/token-plan-personal-overview"},
+    {"name":"Z.ai / Zhipu","routes":["zai","zhipuai","zai-coding-plan","zhipuai-coding-plan"],"source":"https://docs.z.ai/devpack/overview"},
+    {"name":"Xiaomi MiMo","routes":["xiaomi","xiaomi-token-plan-ams","xiaomi-token-plan-cn","xiaomi-token-plan-sgp"],"source":"https://mimo.mi.com/docs/en-US/price/token-plan"},
+    {"name":"MiniMax","routes":["minimax","minimax-cn","minimax-coding-plan","minimax-cn-coding-plan"],"source":"https://platform.minimax.io/docs/m-plan/usage-rules"},
+    {"name":"Kimi / Moonshot","routes":["moonshotai","moonshotai-cn","kimi-code-plan-global","kimi-code-plan-cn"],"source":"https://www.kimi.com/code/docs/en/kimi-code/membership.html"}
+  ],
+  "plans": {
+    "opencode-go": {"kind":"plan-value","source":"https://opencode.ai/docs/console/go/#usage-limits","usdMonthly":{"go":10,"go-plus":40,"go-teams":20},"teamPerSeat":true,"usdTerms":{"go":{"3":28.5,"6":55.5,"12":108},"go-plus":{"3":114,"6":222,"12":432}},"allowance":"shared; sum each request's cost divided by the model's monthly allowance for the chosen plan","windows":{"hours5":0.2,"week":0.5,"weekReset":"Mon 00:00 UTC","month":1},"afterLimit":"free models, or wallet only when Use balance is enabled"},
+    "tokenharbor": {"kind":"wallet-and-plan","source":"https://tokenharbor.ai/docs/billing/subscription","passes":{"agent":{"usdMonthly":1.99,"allowanceValue":10,"walletDiscount":0.05},"office":{"usdMonthly":9.99,"allowanceValue":35,"walletDiscount":0.1},"frontier":{"usdMonthly":99,"allowanceValue":180,"walletDiscount":0.15}},"windows":{"days":7,"windowsPerPeriod":4},"afterLimit":"optional wallet fallback; Pass boost and eligibility depend on model and plan","pricePage":"https://tokenharbor.ai/pricing","eligibility":{"agent":{"maxUsdInput":0.2,"maxUsdOutput":1,"named":["gpt-5.6-luna","mimo-v2.5-pro"]},"office":{"maxUsdInput":1,"maxUsdOutput":4,"named":["muse-spark-1-3","claude-sonnet-5.5","claude-sonnet-5","gpt-5.6-terra","deepseek-v4-pro","qwen3.8-max","glm-5.4","glm-5.3","grok-4.7","grok-4.6"]},"frontier":{"allPerToken":true}},"timeTariffs":[{"models":["deepseek-v4.1-flash"],"factor":0.5,"streams":["input","output"],"outsideUtcWeekdayRanges":[["01:00","04:00"],["06:00","10:00"]]},{"models":["deepseek-v4.1-flash-1214","deepseek-v4.1-flash-1017","deepseek-v4-pro","deepseek-v4-flash"],"factor":0.5,"streams":["input","output","cache_read"],"utcDailyRange":["14:00","00:00"]}]},
+    "alibaba-token-plan": {"kind":"plan-only","source":"https://www.alibabacloud.com/help/en/model-studio/token-plan-personal-overview","region":"Singapore","unit":"credits","usdMonthly":{"lite":6,"essential":10,"standard":18,"pro":43},"monthlyCredits":{"lite":20000,"essential":45000,"standard":80000,"pro":200000},"extra":{"usd":15,"credits":20000},"afterLimit":"extra bundles or service pauses"},
+    "alibaba-token-plan-cn": {"kind":"plan-only","region":"China","unit":"credits"},
+    "alibaba-coding-plan": {"kind":"plan-only","source":"https://www.alibabacloud.com/help/en/model-studio/coding-plan","unit":"requests","windows":{"hours5":6000,"week":45000,"month":90000},"usdMonthly":{"pro":50}},
+    "alibaba-coding-plan-cn": {"kind":"plan-only","unit":"requests"},
+    "zai-coding-plan": {"kind":"plan-only","source":"https://docs.z.ai/devpack/overview","unit":"credits","tokensDivisor":10000,"multipliersInReadOut":{"glm-5.4":[4.6,1.1,16],"glm-5.3":[6.9,1.7,24],"glm-5.3-flash":[2.3,0.56,8]},"peak":{"utcDays":[1,2,3,4,5],"start":"06:00","end":"10:00","offPeakFactor":0.5},"promotion":{"model":"glm-5.3-flash","from":"2026-11-24","through":"2027-01-31","factor":0.5},"windows":{"lite":[2000,10000],"pro":[12000,60000],"max":[28000,140000]},"windowOrder":["5 hours","week"],"afterLimit":"credit pack or wait for reset"},
+    "zhipuai-coding-plan": {"kind":"plan-only","region":"China","unit":"credits"},
+    "xiaomi-token-plan-ams": {"sameRulesAs":"xiaomi-token-plan-sgp","region":"Europe"},
+    "xiaomi-token-plan-cn": {"sameRulesAs":"xiaomi-token-plan-sgp","region":"China"},
+    "xiaomi-token-plan-sgp": {"kind":"plan-only","source":"https://mimo.mi.com/docs/en-US/price/token-plan","region":"Singapore","unit":"credits","usdMonthly":{"lite":6,"standard":16,"pro":50,"max":100},"cnyMonthly":{"lite":39,"standard":99,"pro":329,"max":659},"monthlyCredits":{"lite":4100000000,"standard":11000000000,"pro":38000000000,"max":82000000000},"creditsPerTokenInReadOut":{"mimo-v2.6-pro":[300,2.5,600],"mimo-v2.6-flash":[100,2,200],"mimo-v2.6-pro-ultraspeed":[3000,25,6000]},"eligibleTiers":{"mimo-v2.6-pro-ultraspeed":["pro","max"]},"creditsPerAudioHour":{"mimo-v2.5-asr":30000000},"afterLimit":"service pauses; no wallet fallback"},
+    "minimax-coding-plan": {"kind":"plan-only","source":"https://platform.minimax.io/docs/m-plan/usage-rules","unit":"plan quota","windows":{"go":[5,168],"explore":[5,168],"build":[5,168],"scale":[168]},"windowUnit":"hours","weeklyOnly":["MiniMax M4","DeepSeek V4.1 Flash","image models","video models"],"afterLimit":"supported capabilities can consume purchased Credits"},
+    "minimax-cn-coding-plan": {"kind":"plan-only","region":"China","unit":"plan quota"},
+    "kimi-code-plan-global": {"kind":"plan-only","source":"https://www.kimi.com/code/docs/en/kimi-code/membership.html","unit":"shared membership quota","windows":{"rollingHours":5,"monthly":true},"afterLimit":"Extra Usage balance only if enabled"},
+    "kimi-code-plan-cn": {"kind":"plan-only","region":"China","unit":"shared membership quota"}
+  },
+  "verifiedModelQuotes": {
+    "tokenharbor": {
+      "mimo-v2.5": {"rates":[0.14,0.28,0.0028],"source":"https://tokenharbor.ai/models/mimo-v2.5","verified":"2026-12-30"},
+      "mimo-v2.5:free": {"rates":[0,0],"source":"https://tokenharbor.ai/models/mimo-v2.5%3Afree","verified":"2026-12-30"},
+      "glm-5.4": {"rates":[1.4,4.4,0.28],"source":"https://tokenharbor.ai/models/glm-5.4","verified":"2026-12-30"},
+      "gemini-helium": {"rates":[1.5,7.5,0.075],"source":"https://tokenharbor.ai/models/gemini-helium","verified":"2026-12-30"}
+    }
+  }
+}

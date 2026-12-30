@@ -1,4 +1,4 @@
 name: token-cost-meter
 version: "1.1.0"
-description: "Live token usage, model-aware USD cost and prompt-cache savings in the Hermes Desktop status bar, plus a persistent per-day ledger that survives restarts. Falls back to a bundled models.dev rate table so subscription routes (GitHub Copilot and friends), which report no pricing, still show a cost estimate."
+description: "Live token usage, model-aware USD estimates and prompt-cache savings in Hermes Desktop, with a persistent local ledger. Uses per-provider public price snapshots and exact publisher references when the serving route has no price."
 author: "AFei"

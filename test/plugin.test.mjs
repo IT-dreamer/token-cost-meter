@@ -41,6 +41,201 @@ const copilotPayload = rates => ({
   ]
 })
 
+function frame(type, seq, payload, generation = seq) {
+  return { type, seq, payload, session_id: 's', replay_epoch: 'wire-1', authority_epoch: 1, execution_generation: generation }
+}
+
+function rawFrame(seq, model, provider, { input = 100, output = 10, read = 50, write = 0, calls = 1, generation = seq } = {}) {
+  return frame('session.usage', seq, {
+    model, provider, input_tokens: input, output_tokens: output, cache_read_tokens: read, cache_write_tokens: write, api_calls: calls,
+    usage: { model, input, output, prompt: input + read + write, calls, cache_hit_pct: 80 }
+  }, generation)
+}
+
+const switchTo = (seq, model, provider, lazy = true) => frame('session.info', seq, { model, provider, lazy })
+const liveLedger = (led, event, payload = null) => T.applyUsageEvent(led, event, { now: NOW, storedId: 'chat', payload })
+
+test('A → B → A → C → B → D: each run is counted once; delayed frames cannot change price or route', () => {
+  const suppliers = ['vendor-a', 'vendor-b', 'other-a', 'vendor-c', 'vendor-b', 'vendor-d']
+  const models = ['A', 'B', 'A', 'C', 'B', 'D']
+  const quotes = [1, 2, 3, 4, 2, 5]
+  let led = T.emptyLedger()
+  for (const [i, model] of models.entries()) {
+    const seq = i * 4 + 1
+    const provider = suppliers[i]
+    const rate = `$${quotes[i]}`
+    // The currently selected catalog provider is deliberately different.
+    const catalog = { provider: 'vendor-d', providers: [{ slug: provider, pricing: { [model]: { input: rate, output: rate, cache: rate } } }] }
+    const info = switchTo(seq, model, provider)
+    info.payload.usage = { model, input: 999_999 }
+    const usage = rawFrame(seq + 1, model, provider)
+    led = liveLedger(led, info, catalog)
+    led = liveLedger(led, usage, catalog)
+    led = liveLedger(led, frame('message.complete', seq + 2, { usage: usage.payload.usage }), catalog)
+    assert.equal(liveLedger(led, usage, catalog), led)
+  }
+  const late = rawFrame(100, 'A', 'vendor-a', { generation: 2, input: 9999 })
+  assert.equal(liveLedger(led, late), led)
+  assert.equal(liveLedger(led, switchTo(5, 'B', 'vendor-b')), led)
+  const b = led.sessions.chat
+  assert.deepEqual([b.input, b.output, b.cacheRead, b.calls, b.model], [600, 60, 300, 6, 'D'])
+  const { rows, totals } = T.summarize(led, () => true, null)
+  assert.deepEqual(rows.filter(r => r.model === 'A').map(r => [r.provider, r.input]).sort(), [['other-a', 100], ['vendor-a', 100]])
+  assert.equal(rows.find(r => r.model === 'B').calls, 2)
+  assert.equal(totals.hitPct, 300 / 900 * 100)
+  assert.ok(Math.abs(b.cost - 0.00272) < 1e-10)
+})
+
+test('same model on another custom line uses the confirmed provider, not the current catalog route', () => {
+  let led = liveLedger(T.emptyLedger(), switchTo(1, 'A', 'custom:first'))
+  led = liveLedger(led, rawFrame(2, 'A', 'custom'))
+  led = liveLedger(led, switchTo(3, 'A', 'custom:second'))
+  led = liveLedger(led, rawFrame(4, 'A', 'custom'))
+  assert.deepEqual(T.summarize(led, () => true, null).rows.map(r => [r.provider, r.calls]).sort(),
+    [['custom:first', 1], ['custom:second', 1]])
+})
+
+test('rounding cannot make the ledger invent a reset or cache write', () => {
+  const first = rawFrame(1, 'A', 'openai', { input: 1000, read: 8000, write: 1000 })
+  const second = rawFrame(2, 'A', 'openai', { input: 1010, read: 8000, write: 1000, calls: 2 })
+  let led = liveLedger(T.emptyLedger(), first)
+  led = liveLedger(led, second)
+  assert.deepEqual([led.sessions.chat.input, led.sessions.chat.cacheRead, led.sessions.chat.cacheWrite], [1010, 8000, 1000])
+  const projected = [first, second].map(e => ({ ...e, payload: { usage: e.payload.usage } }))
+  led = projected.reduce((l, e) => liveLedger(l, e), T.emptyLedger())
+  assert.equal(led.sessions.chat.input, 10_010)
+  assert.equal(led.sessions.chat.cacheUnknown, 10_010)
+  assert.equal(led.sessions.chat.pricedTokens, 0)
+  assert.equal(T.summarize(led, () => true, null).totals.hitPct, null)
+})
+
+test('a route change without a confirmed reset establishes a baseline, not a second bill', () => {
+  let led = liveLedger(T.emptyLedger(), rawFrame(1, 'A', 'openai'))
+  led = liveLedger(led, switchTo(2, 'B', 'anthropic', false))
+  led = liveLedger(led, rawFrame(3, 'B', 'anthropic', { input: 200, calls: 2 }))
+  assert.equal(led.sessions.chat.input, 100)
+  assert.equal(led.sessions.chat.coverageIncomplete, true)
+  led = liveLedger(led, rawFrame(4, 'B', 'anthropic', { input: 230, calls: 3 }))
+  assert.equal(led.sessions.chat.input, 130)
+})
+
+test('regression on the same route without a boundary is not booked as a reset', () => {
+  let led = liveLedger(T.emptyLedger(), rawFrame(1, 'A', 'openai'))
+  led = liveLedger(led, rawFrame(2, 'A', 'openai', { input: 50, read: 0 }))
+  assert.equal(led.sessions.chat.input, 100)
+  assert.equal(led.sessions.chat.coverageIncomplete, true)
+  led = liveLedger(led, rawFrame(3, 'A', 'openai', { input: 110, calls: 2 }))
+  assert.equal(led.sessions.chat.input, 110)
+})
+
+test('a replay gap preserves earlier charges and refuses the first ambiguous snapshot', () => {
+  let led = liveLedger(T.emptyLedger(), rawFrame(1, 'A', 'openai'))
+  led = liveLedger(led, { type: 'session.replay_gap', session_id: 's', payload: { replay_epoch: 'wire-1', latest_seq: 5 } })
+  led = liveLedger(led, rawFrame(6, 'A', 'openai', { input: 500 }))
+  assert.equal(led.sessions.chat.input, 100)
+  assert.equal(led.sessions.chat.coverageIncomplete, true)
+})
+
+test('a conversation priced from more than one publisher says so instead of naming one', () => {
+  let led = liveLedger(T.emptyLedger(), rawFrame(1, 'gpt-6.2-sol', 'custom:x'),
+    { providers: [{ slug: 'openai', pricing: { 'gpt-6.2-sol': { input: '$2', output: '$8', cache: '$1' } } }] })
+  led = liveLedger(led, switchTo(2, 'DeepSeek-V4.1-Flash', 'custom:x'))
+  led = liveLedger(led, rawFrame(3, 'DeepSeek-V4.1-Flash', 'custom:x'))
+  const { rows } = T.summarize(led, () => true, null)
+  const merged = { ...rows[0], officialSlugs: [...new Set(rows.flatMap(r => r.officialSlugs || []))] }
+  const { totals } = T.summarize(led, () => true, null)
+  assert.deepEqual(merged.officialSlugs.sort(), ['deepseek', 'openai'])
+  assert.equal(totals.cacheEstimated, false)
+})
+
+test('cache hit rate survives a model switch: known split only, marked when partial', () => {
+  // A: 800 read / 200 fresh. B: split unknown (projection only). A again: 900 read / 100 fresh.
+  let led = liveLedger(T.emptyLedger(), rawFrame(1, 'A', 'openai', { input: 200, read: 800 }))
+  led = liveLedger(led, switchTo(2, 'B', 'openai'))
+  led = liveLedger(led, { ...rawFrame(3, 'B', 'openai'), payload: { usage: { model: 'B', input: 400, prompt: 400, output: 10, calls: 1 } } })
+  led = liveLedger(led, switchTo(4, 'A', 'openai'))
+  led = liveLedger(led, rawFrame(5, 'A', 'openai', { input: 100, read: 900, calls: 2 }))
+  const b = led.sessions.chat
+  assert.deepEqual([b.cacheRead, b.cacheUnknown], [1700, 400])
+  const { totals } = T.summarize(led, () => true, null)
+  // 1700 read / (1700 + 300 known fresh) — the 400 unknown-split tokens are excluded, not counted as misses
+  assert.equal(totals.hitPct, 1700 / 2000 * 100)
+  assert.equal(T.hitPctOf(b), 1700 / 2000 * 100)
+  assert.equal(T.hitPctOf({ ...b, cacheRead: 0, cacheUnknown: b.input }), null)
+})
+
+test('a multi-model conversation tracks each model separately for the hover breakdown', () => {
+  let led = liveLedger(T.emptyLedger(), rawFrame(1, 'A', 'openai'))
+  led = liveLedger(led, switchTo(2, 'B', 'openai'))
+  led = liveLedger(led, rawFrame(3, 'B', 'openai', { input: 300, read: 100 }))
+  const b = led.sessions.chat
+  assert.deepEqual(b.models, ['A', 'B'])
+  assert.equal(b.byModel.A.tokens, 160)
+  assert.equal(b.byModel.B.tokens, 410)
+  assert.equal(b.byModel.A.cost + b.byModel.B.cost, b.cost)
+})
+
+test('GLM and MiMo resolve to their publisher because the publisher namespace is stripped', () => {
+  const g = T.resolveRates({ model: 'glm-5.3', provider: 'custom:rakuten-work', payload: null, remembered: null })
+  assert.equal(g.origin, 'official')
+  assert.equal(g.foreignSlug, 'zai')
+  assert.deepEqual([g.rates.input, g.rates.output], [1.4, 4.4])
+  for (const id of ['zai/glm-5.3', 'zai-org/glm-5.3', 'zhipu/glm-5.3', 'GLM-5.3']) {
+    const r = T.resolveRates({ model: id, provider: 'custom:rakuten-work', payload: null, remembered: null })
+    assert.equal(r.origin, 'official', id)
+    assert.equal(r.foreignSlug, 'zai', id)
+    assert.equal(r.rates.input, 1.4, id)
+  }
+  const mimo = T.resolveRates({ model: 'MiMo-V2.6-Pro', provider: 'custom:rakuten-work', payload: null, remembered: null })
+  assert.equal(mimo.origin, 'official')
+  assert.equal(mimo.foreignSlug, 'xiaomi')
+  assert.deepEqual([mimo.rates.input, mimo.rates.output, mimo.rates.cache], [0.435, 0.87, 0.0036])
+  // An unpublished version stays unpriced instead of borrowing a neighbour's rate.
+  const unknown = T.resolveRates({ model: 'glm-9.9', provider: 'custom:rakuten-work', payload: null, remembered: null })
+  assert.equal(unknown.origin, 'none')
+})
+
+test('platform prices follow verified route identity, never the MiMo version or a private gateway name', () => {
+  const model = 'mimo-v2.5'
+  const rate = { input: 0.14, output: 0.28, cache: 0.0028 }
+  assert.deepEqual(T.resolveRates({ model, provider: 'tokenharbor' }).rates, rate)
+  assert.equal(T.resolveRates({ model, provider: 'xiaomi' }).rates, null)
+  assert.equal(T.resolveRates({ model, provider: 'opencode-go' }).rates, null)
+  assert.equal(T.resolveRates({ model: `${model}:free`, provider: 'tokenharbor' }).rates.output, 0)
+  const provider = 'custom:harbor'
+  const payload = { provider, model, providers: [{ slug: provider, is_current: true, api_url: 'https://tokenharbor.ai/v1' }] }
+  assert.deepEqual(T.resolveRates({ model, provider, payload }).rates, rate)
+  for (const api_url of ['https://tokenharbor.ai.example.com/v1', 'http://tokenharbor.ai/v1', 'https://tokenharbor.ai/not-v1']) {
+    assert.equal(T.resolveRates({ model, provider, payload: { ...payload, providers: [{ ...payload.providers[0], api_url }] } }).rates, null)
+  }
+  assert.equal(T.resolveRates({ model, provider, payload: { ...payload, provider: 'other' } }).rates, null)
+  assert.equal(T.resolveRates({ model: 'xiaomi/glm-5.3', provider: 'custom:private' }).rates, null)
+})
+
+test('OpenCode Go usage value is not PAYG; quotas and conditional prices do not turn into false zeroes', () => {
+  const provider = 'opencode-go'
+  const r = T.resolveRates({ model: 'mimo-v2.6-pro', provider })
+  assert.equal(r.origin, 'planvalue')
+  assert.equal(r.rates.cache, 0.003625)
+  assert.equal(r.billing.modelRule.monthlyUsageUsd['go-plus'], 60)
+  assert.equal(T.resolveRates({ model: 'opencode-zen/deepseek-v4.1-flash', provider: 'opencode-zen' }).rates.input, 0.12)
+  assert.equal(T.resolveRates({ model: 'kilo-auto/efficient', provider: 'kilocode' }).rates, null)
+  assert.equal(T.resolveRates({ model: 'glm-5.3', provider: 'zai-coding-plan', payload: {
+    providers: [{ slug: 'zai-coding-plan', pricing: { 'glm-5.3': { input: 0, output: 0 } } }]
+  } }).rates, null)
+  const book = (provider, model, extra = {}) => T.applyUsage(T.emptyLedger(), {
+    provider, now: NOW, sessionId: 'run', storedId: 's',
+    usage: { model, input: 1_000_000, output: 100, cache_read: 100, cache_write: 0, ...extra }
+  }).sessions.s
+  assert.ok(book(provider, 'mimo-v2.6-pro').sources.planvalue)
+  const hours = book(provider, 'deepseek-v4.1-flash')
+  assert.equal(hours.pricedTokens, 0)
+  assert.equal(hours.unpricedTokens, 1_000_200)
+  assert.equal(hours.saved, 0)
+  assert.equal(book(provider, 'deepseek-v4.1-flash', { cost_usd: 0.12 }).cost, 0.12)
+  assert.equal(book('xiaomi-token-plan-sgp', 'mimo-v2.6-pro').pricedTokens, 0)
+})
+
 test('readUsage: hit% present — gap split into reads + writes, input not reduced twice', () => {
   const u = T.readUsage({ input: 100, prompt: 150, cache_hit_pct: 20, output: 10 })
   assert.equal(u.input, 100)
@@ -77,10 +272,16 @@ test('resolveRates: own provider wins over a foreign row with the same model', (
   assert.deepEqual(r.rates, { input: 5, output: 25, cache: 0.5 })
 })
 
-test('resolveRates: empty own catalog -> bundled table of the same provider, not nous', () => {
-  const r = T.resolveRates({ model: 'claude-opus-5', provider: 'github-copilot', payload: copilotPayload(null) })
+test('resolveRates: empty own catalog uses the bundled table of the same provider', () => {
+  const model = 'claude-opus-5.6'
+  const r = T.resolveRates({ model, provider: 'github-copilot', payload: {
+    providers: [
+      { slug: 'github-copilot', pricing: {} },
+      { slug: 'nous', pricing: { [model]: { input: '$999', output: '$999' } } }
+    ]
+  } })
   assert.equal(r.origin, 'bundled')
-  assert.equal(r.rates.input, 5)
+  assert.ok(r.rates.input < 999)
 })
 
 test('resolveRates: remembered rates are scoped by provider', () => {
@@ -89,11 +290,87 @@ test('resolveRates: remembered rates are scoped by provider', () => {
   assert.equal(T.resolveRates({ model: 'm', provider: 'openai', remembered }).origin, 'none')
 })
 
-test('resolveRates: unknown provider -> foreign and flagged', () => {
+test('resolveRates: unknown provider uses the exact publisher public reference', () => {
   const r = T.resolveRates({ model: 'claude-opus-5', provider: '', payload: null })
-  assert.equal(r.origin, 'foreign')
+  assert.equal(r.origin, 'official')
   assert.equal(r.providerUnknown, true)
-  assert.ok(r.foreignSlug)
+  assert.equal(r.foreignSlug, 'anthropic')
+})
+
+test('DeepSeek: official model ID, versioned name and documented alias agree', () => {
+  const doc = JSON.parse(readFileSync(new URL('../scripts/deepseek-pricing.json', import.meta.url), 'utf8'))
+  const [input, output, cache] = doc.models['deepseek-flash'].off_peak
+  for (const model of ['DeepSeek-V4.1-Flash', 'DeepSeek-V4.1-Flash-1214', 'deepseek-ai/DeepSeek-V4.1-Flash', 'deepseek-flash']) {
+    const r = T.resolveRates({ model, provider: 'custom:rakuten-starter', payload: { providers: [
+      { slug: 'openrouter', pricing: { [model]: { input: '$9', output: '$9' } } }
+    ] } })
+    assert.equal(r.origin, 'official', model)
+    assert.equal(r.foreignSlug, 'deepseek', model)
+    assert.deepEqual(r.rates, { input, output, cache }, model)
+  }
+  const own = T.resolveRates({ model: 'deepseek-flash', provider: 'deepseek' })
+  assert.equal(own.origin, 'bundled')
+  assert.deepEqual(own.rates, { input, output, cache })
+})
+
+test('DeepSeek: an unverified version remains unpriced, even with a reseller quote', () => {
+  for (const model of ['DeepSeek-V4.1-Flash-Coding', 'DeepSeek-V4.1-Flash-1017', 'DeepSeek-V4-Flash', 'DeepSeek-V4.01-Flash', 'other-lab/DeepSeek-V4.1-Flash']) {
+    const r = T.resolveRates({ model, provider: 'custom:unknown', payload: { providers: [
+      { slug: 'openrouter', pricing: { [model]: { input: '$0.10', output: '$0.50' } } }
+    ] } })
+    assert.equal(r.origin, 'none', model)
+    assert.equal(r.rates, null, model)
+  }
+  // The legacy API alias DOES have a supported price on DeepSeek's own route.
+  assert.equal(T.resolveRates({ model: 'deepseek-v4-flash', provider: 'deepseek' }).origin, 'bundled')
+})
+
+test('the same model picks distinct quotes on two public suppliers', () => {
+  const model = 'DeepSeek-V4.1-Flash'
+  const first = T.resolveRates({ model, provider: 'deepinfra' })
+  const second = T.resolveRates({ model, provider: 'openrouter' })
+  for (const r of [first, second]) assert.equal(r.origin, 'bundled')
+  assert.ok(first.rates.input > 0 && second.rates.input > 0)
+  assert.notDeepEqual(first.rates, second.rates)
+  assert.deepEqual(T.resolveRates({ model: 'deepseek/deepseek-v4.1-flash', provider: 'openrouter' }).rates, second.rates)
+  assert.deepEqual(T.resolveRates({ model: 'deepseek-ai/DeepSeek-V4.1-Flash', provider: 'deepinfra' }).rates, first.rates)
+})
+
+test('live prices do not guess across namespaces or use a partial quote as free', () => {
+  const payload = { providers: [{ slug: 'active', pricing: {
+    'lab-a/shared': { input: '$2', output: '$3' },
+    'lab-b/shared': { input: '$4', output: '$5' },
+    partial: { input: '$7' }
+  } }] }
+  for (const model of ['shared', 'lab-c/shared', 'partial']) {
+    assert.equal(T.resolveRates({ model, provider: 'active', payload }).origin, 'none')
+  }
+  assert.equal(T.resolveRates({ model: 'lab-b/shared', provider: 'active', payload }).rates.input, 4)
+})
+
+test('official reference dollars, provider and price source are persisted and exported', () => {
+  const ledger = T.applyUsage(T.emptyLedger(), {
+    now: NOW, provider: 'custom:rakuten-starter', sessionId: 's', storedId: 'conv',
+    usage: { model: 'DeepSeek-V4.1-Flash', input: 1_000_000, output: 1_000_000, cache_read: 1_000_000 }
+  })
+  const s = T.summarize(ledger, () => true, null)
+  assert.equal(s.rows[0].provider, 'custom:rakuten-starter')
+  assert.equal(s.rows[0].foreignSlug, 'deepseek')
+  assert.ok(Math.abs(s.rows[0].cost - 0.753) < 1e-12)
+  assert.equal(ledger.sessions.conv.sources.official, 3_000_000)
+  assert.equal(s.totals.foreignTokens, 3_000_000)
+  assert.match(T.ledgerCsv(ledger), /,0\.753,official,/)
+})
+
+test('cache-write rate is applied even if cache reads are explicitly free', () => {
+  const payload = { providers: [{ slug: 'test-provider', pricing: {
+    m: { input: '$2', output: '$10', cache: 'free', cacheWrite: '$3' }
+  } }] }
+  const ledger = T.applyUsage(T.emptyLedger(), {
+    now: NOW, payload, provider: 'test-provider', sessionId: 's',
+    usage: { model: 'm', input: 1_000_000, output: 1_000_000, cache_read: 1_000_000, cache_write: 1_000_000 }
+  })
+  assert.equal(T.summarize(ledger, () => true, null).totals.cost, 15)
 })
 
 test('applyUsage: deltas, settlement at record time, no-op on repeat', () => {
@@ -116,11 +393,11 @@ test('applyUsage: deltas, settlement at record time, no-op on repeat', () => {
   assert.equal(s2.totals.cost, 30)
 })
 
-test('applyUsage: counter reset adopts the new run whole', () => {
+test('applyUsage: a confirmed new run adopts its counters from zero', () => {
   const payload = copilotPayload({ input: '$1', output: '$1', cache: '$1' })
   const args = { now: NOW, payload, provider: 'github-copilot', sessionId: 's' }
   let led = T.applyUsage(T.emptyLedger(), { ...args, usage: { model: 'claude-opus-5', input: 500, calls: 3 } })
-  led = T.applyUsage(led, { ...args, usage: { model: 'claude-opus-5', input: 100, calls: 1 } })
+  led = T.applyUsage(led, { ...args, newRun: true, usage: { model: 'claude-opus-5', input: 100, calls: 1 } })
   const r = T.summarize(led, () => true, null).rows[0]
   assert.equal(r.input, 600)
   assert.equal(r.calls, 4)
@@ -183,8 +460,10 @@ test('v1 migration keeps tokens, marks them legacy, never fakes a settled cost',
   assert.equal(s.rows[0].cost, 5)
   assert.equal(s.totals.legacyTokens, 1_000_000)
   // Continuing the same session after upgrade must not double count.
-  const next = T.applyUsage(ledger, { now: NOW, provider: 'github-copilot', sessionId: 's', usage: { model: 'claude-opus-5', input: 1_000_000, calls: 1 } })
-  assert.equal(next, ledger)
+  const next = T.applyUsageEvent(ledger, rawFrame(1, 'claude-opus-5', 'github-copilot', { input: 1_000_000 }), { now: NOW })
+  assert.deepEqual(next.days, ledger.days)
+  const incremented = T.applyUsageEvent(next, rawFrame(2, 'claude-opus-5', 'github-copilot', { input: 1_000_010 }), { now: NOW })
+  assert.equal(T.summarize(incremented, () => true, null).rows.find(r => !r.legacy).input, 10)
 })
 
 test('CSV export: header, settled cost, formula injection neutralised', () => {
