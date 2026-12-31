@@ -29,7 +29,7 @@ import {
   useQuery,
   useValue
 } from '@hermes/plugin-sdk'
-import { useEffect } from 'react'
+import { useEffect, useRef } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 
 const ID = 'token-cost-meter'
@@ -818,28 +818,10 @@ function enqueueUsage(sessionId, usage) {
 
 async function writeClipboard(text) {
   try {
-    if (osApi && typeof osApi.writeClipboard === 'function' && (await osApi.writeClipboard(text))) return true
+    return typeof osApi?.writeClipboard === 'function' && Boolean(await osApi.writeClipboard(text))
   } catch {
-    /* fall through */
+    return false
   }
-  try {
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      await navigator.clipboard.writeText(text)
-      return true
-    }
-  } catch {
-    /* fall through to the desktop bridge */
-  }
-  try {
-    const bridge = typeof window !== 'undefined' && window.hermesDesktop
-    if (bridge && typeof bridge.writeClipboard === 'function') {
-      await bridge.writeClipboard(text)
-      return true
-    }
-  } catch {
-    /* no clipboard */
-  }
-  return false
 }
 
 async function exportLedger(kind, t) {
@@ -1231,17 +1213,9 @@ function LedgerPage() {
   const { rows, totals } = useSummary(range)
   const dayCount = Object.keys(led.days).length
 
-  // Esc closes the page, unless the user is typing somewhere.
+  const ledgerRoot = useRef(null)
   useEffect(() => {
-    const onKey = e => {
-      if (e.key !== 'Escape' || e.defaultPrevented) return
-      const el = e.target
-      if (el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName))) return
-      if (document.querySelector('[role="dialog"]')) return
-      closeLedger()
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
+    ledgerRoot.current?.focus({ preventScroll: true })
   }, [])
 
   const cells = r => {
@@ -1287,6 +1261,15 @@ function LedgerPage() {
 
   return jsxs('div', {
     className: 'mx-auto flex w-full max-w-3xl flex-col gap-4 p-6',
+    ref: ledgerRoot,
+    tabIndex: -1,
+    onKeyDown: e => {
+      const el = e.target
+      if (e.key !== 'Escape' || e.defaultPrevented || !e.currentTarget.contains(el)) return
+      if (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) return
+      e.preventDefault()
+      closeLedger()
+    },
     children: [
       jsxs('div', {
         className: 'flex flex-wrap items-center justify-between gap-3',

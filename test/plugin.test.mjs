@@ -9,20 +9,32 @@ import { test } from 'node:test'
 import { pathToFileURL } from 'node:url'
 
 const src = readFileSync(new URL('../desktop/plugin.js', import.meta.url), 'utf8')
+
+test('clipboard stays on the public Desktop SDK', () => {
+  const helper = src.split('async function writeClipboard(text) {')[1].split('async function exportLedger')[0]
+  assert.match(helper, /osApi\.writeClipboard\(text\)/)
+  assert.doesNotMatch(helper, /hermesDesktop|navigator\.clipboard/)
+})
+
+test('Escape handling is scoped to the ledger rather than the app', () => {
+  const page = src.split('function LedgerPage() {')[1].split('\n}\n')[0]
+  assert.doesNotMatch(page, /document\.querySelector|window\.addEventListener/)
+  assert.match(page, /onKeyDown:/)
+})
 const stub = `
 const atom = v => { let s = v; return { get: () => s, set: n => { s = n }, listen: () => () => {} } }
 const noop = () => null
 const Badge = noop, Button = noop, Codicon = noop, SegmentedControl = noop, Tip = noop
 const cn = (...a) => a.filter(Boolean).join(' ')
 const host = { state: { focusedSessionId: { get: () => null, listen: () => () => {} }, focusedStoredSessionId: { get: () => null, listen: () => () => {} }, profile: { get: () => '' }, focusedSessionProfile: { get: () => '' } }, notify() {}, navigate(p) { globalThis.__nav.push(p); globalThis.window.location.hash = '#' + p }, request: async () => null }
-const useEffect = noop
+const useEffect = noop, useRef = value => ({ current: value })
 const queryClient = { fetchQuery: async q => q.queryFn(), getQueryData: () => null }
 const usePluginI18n = noop, useQuery = noop, useValue = noop
 const jsx = noop, jsxs = noop
 `
 const body = src
   .replace(/import \{[^}]*\} from '@hermes\/plugin-sdk'\n/, stub)
-  .replace(/import \{ useEffect \} from 'react'\n/, '')
+  .replace(/import \{ useEffect, useRef \} from 'react'\n/, '')
   .replace(/import \{ jsx, jsxs \} from 'react\/jsx-runtime'\n/, '')
 globalThis.__nav = []
 globalThis.window = { location: { hash: '' } }
