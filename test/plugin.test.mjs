@@ -15,21 +15,83 @@ const noop = () => null
 const Badge = noop, Button = noop, Codicon = noop, SegmentedControl = noop, Tip = noop
 const cn = (...a) => a.filter(Boolean).join(' ')
 const host = { state: { focusedSessionId: { get: () => null, listen: () => () => {} }, focusedStoredSessionId: { get: () => null, listen: () => () => {} }, profile: { get: () => '' }, focusedSessionProfile: { get: () => '' } }, notify() {}, navigate(p) { globalThis.__nav.push(p); globalThis.window.location.hash = '#' + p }, request: async () => null }
-const useEffect = noop
 const queryClient = { fetchQuery: async q => q.queryFn(), getQueryData: () => null }
-const usePluginI18n = noop, useQuery = noop, useValue = noop
-const jsx = noop, jsxs = noop
+const usePluginI18n = () => key => key, useQuery = () => ({}), useValue = value => value.get()
+const jsx = (type, props) => ({ type, props }), jsxs = jsx
 `
 const body = src
   .replace(/import \{[^}]*\} from '@hermes\/plugin-sdk'\n/, stub)
-  .replace(/import \{ useEffect \} from 'react'\n/, '')
   .replace(/import \{ jsx, jsxs \} from 'react\/jsx-runtime'\n/, '')
 globalThis.__nav = []
 globalThis.window = { location: { hash: '' } }
 const dir = mkdtempSync(join(process.env.TMPDIR || tmpdir(), 'tcm-'))
 const file = join(dir, 'plugin.mjs')
-writeFileSync(file, body)
-const { __test: T } = await import(pathToFileURL(file).href)
+writeFileSync(file, `${body}\nexport { LedgerPage, writeClipboard }; export const setOsApi = value => { osApi = value }\n`)
+const { __test: T, LedgerPage, writeClipboard, setOsApi } = await import(pathToFileURL(file).href)
+
+test('clipboard writes through the SDK and never falls back to a private bridge', async () => {
+  const writes = []
+  const privateWrites = []
+  const navigatorDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: { clipboard: { writeText: text => privateWrites.push(text) } }
+  })
+  window.hermesDesktop = { writeClipboard: text => privateWrites.push(text) }
+  try {
+    setOsApi({ writeClipboard: async text => { writes.push(text); return true } })
+    assert.equal(await writeClipboard('ledger JSON'), true)
+    assert.deepEqual(writes, ['ledger JSON'])
+    setOsApi({ writeClipboard: async () => false })
+    assert.equal(await writeClipboard('unavailable'), false)
+    setOsApi({ writeClipboard: async () => { throw new Error('unavailable') } })
+    assert.equal(await writeClipboard('denied'), false)
+    setOsApi(null)
+    assert.equal(await writeClipboard('missing'), false)
+    assert.deepEqual(privateWrites, [])
+  } finally {
+    delete window.hermesDesktop
+    if (navigatorDescriptor) Object.defineProperty(globalThis, 'navigator', navigatorDescriptor)
+    else delete globalThis.navigator
+    setOsApi(null)
+  }
+})
+
+test('Escape closes the ledger only when the ledger owns the event', async () => {
+  const { onKeyDown } = LedgerPage().props
+  assert.equal(typeof onKeyDown, 'function')
+  const button = { tagName: 'BUTTON' }
+  const input = { tagName: 'INPUT' }
+  const textbox = { tagName: 'DIV', isContentEditable: true }
+  const outside = { tagName: 'BUTTON' }
+  const currentTarget = { isConnected: true, contains: el => [button, input, textbox].includes(el) }
+  window.location.hash = '#/previous'
+  T.openLedger()
+  const start = globalThis.__nav.length
+  const key = (target, options) => {
+    const nativeEvent = { defaultPrevented: false }
+    onKeyDown({ key: 'Escape', target, currentTarget, nativeEvent, ...options })
+    return nativeEvent
+  }
+  const flush = () => new Promise(resolve => setTimeout(resolve, 0))
+  key(outside)
+  key(input)
+  key(textbox)
+  key(button, { defaultPrevented: true })
+  key(button, { key: 'Enter' })
+  const hostDialogEscape = key(button)
+  hostDialogEscape.defaultPrevented = true
+  await flush()
+  assert.equal(globalThis.__nav.length, start)
+  key(button)
+  currentTarget.isConnected = false
+  await flush()
+  assert.equal(globalThis.__nav.length, start)
+  currentTarget.isConnected = true
+  key(button)
+  await flush()
+  assert.deepEqual(globalThis.__nav.slice(start), ['/previous'])
+})
 
 const NOW = new Date(2026, 9, 21, 12).getTime()
 const copilotPayload = rates => ({
