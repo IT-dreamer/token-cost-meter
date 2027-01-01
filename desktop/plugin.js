@@ -1079,24 +1079,26 @@ function pruneSnapshots(snaps, now) {
   return Object.fromEntries(fresh)
 }
 
-// A checkpoint is per stream, not per model. Route boundaries are established by
-// the gateway, never by a decrease in a reconstructed cache counter.
-const streamKey = (profile, sessionId) => JSON.stringify(['stream', profile, sessionId])
+// The renderer's profile fallback changes with focus, not with counter identity.
+const streamKey = (connectionId, sessionId) => JSON.stringify(['runtime', connectionId, sessionId])
+const conversationKey = (connectionId, storedId) => !storedId || !connectionId ? storedId
+  : JSON.stringify(['conversation', connectionId, storedId])
 const textId = value => typeof value === 'string' ? value.trim() : ''
 const count = value => Number.isSafeInteger(value) && value >= 0
 const promptOf = b => num(b.input) + num(b.cacheRead) + num(b.cacheWrite)
 const sameRoute = (a, b) => a?.model === b?.model && a?.provider === b?.provider
 const putSnapshot = (led, key, value, at) => pruneSnapshots({ ...led.snapshots, [key]: { ...value, at } }, at)
 
-function markIncomplete(led, storedId, now) {
+function markIncomplete(led, storedId, now, init = { model: '' }) {
   if (!storedId || led.sessions?.[storedId]?.coverageIncomplete) return led
-  const b = led.sessions?.[storedId] || newBucket({ model: '' })
+  const b = led.sessions?.[storedId] || newBucket(init)
   return { ...led, sessions: pruneSessions({ ...led.sessions, [storedId]: { ...b, coverageIncomplete: true, lastAt: now } }, now) }
 }
 
 /** Fold the positive delta of one confirmed cumulative-counter stream. */
 function applyUsage(led, { now = Date.now(), payload = null, profile = '', provider = '', sessionId, storedId = '', usage,
-  sequence, epoch, state, newRun = false, baseline = false, unverifiedRoute = false }) {
+  snapKey = streamKey('', sessionId), prior = led.snapshots[snapKey]?.reading,
+  sequence, epoch, state, claim, newRun = false, baseline = false, unverifiedRoute = false }) {
   if (!sessionId || !usage) return led
   const model = String(usage.model || '').trim()
   if (!model) return led
@@ -1104,25 +1106,27 @@ function applyUsage(led, { now = Date.now(), payload = null, profile = '', provi
   const cur = readUsage(usage)
   const gatewayCost =
     typeof usage.cost_usd === 'number' && Number.isFinite(usage.cost_usd) && usage.cost_usd >= 0 ? usage.cost_usd : null
-  const snapKey = streamKey(profile, sessionId)
-  const prev = newRun ? null : led.snapshots[snapKey]?.reading
-  const checkpoint = reading => ({ ...led, snapshots: putSnapshot(led, snapKey, {
-    ...state, epoch, sequence, active: { model, provider }, reading
+  const prev = newRun ? null : prior
+  const checkpoint = (reading, incomplete = false) => ({ ...led, snapshots: putSnapshot(led, snapKey, {
+    ...state, epoch, sequence, active: { model, provider }, reading,
+    coverageIncomplete: !!(state?.coverageIncomplete || incomplete)
   }, now) })
-  const reading = { ...cur, costUsd: gatewayCost }
+  const reading = { ...cur, costUsd: gatewayCost, claim, epoch, authorityEpoch: state?.authorityEpoch }
   const promptDelta = promptOf(cur) - promptOf(prev || {})
   const output = cur.output - num(prev?.output)
   const calls = cur.calls - num(prev?.calls)
-  if (baseline) return markIncomplete(checkpoint(reading), storedId, now)
+  if (baseline) return markIncomplete(checkpoint(reading, true), storedId, now, { model, profile, provider })
   if (promptDelta < 0 || output < 0 || calls < 0) {
-    // A stale or regressing snapshot is not evidence of a reset. Keep the
-    // high-water counters so a newer copy cannot rebill the already seen range.
-    return markIncomplete(checkpoint(prev), storedId, now)
+    // An uncorroborated rollback must not lower the high-water mark.
+    return markIncomplete(checkpoint(prev, true), storedId, now)
   }
   if (!promptDelta && !output && !calls) {
     // The rounded completion projection often repeats an exact usage tick.
-    // Keep the exact cache baseline, but advance the replay watermark.
-    return state ? checkpoint(prev && !prev.cacheUnknown && cur.cacheUnknown ? prev : reading) : led
+    // Keep exact cache and claim data when the projection merely repeats it.
+    if (!state) return led
+    const keep = prev && ((!prev.cacheUnknown && cur.cacheUnknown) || (prev.claim && (!claim || prev.claim === claim)))
+    const next = checkpoint(keep ? prev : reading)
+    return state.coverageIncomplete ? markIncomplete(next, storedId, now) : next
   }
   let delta = {
     cacheRead: cur.cacheRead - num(prev?.cacheRead),
@@ -1157,7 +1161,7 @@ function applyUsage(led, { now = Date.now(), payload = null, profile = '', provi
 
   const rates =
     resolved.origin === 'live' && provider ? { ...led.rates, [rateKey(provider, model)]: resolved.rates } : led.rates
-  const snapshots = checkpoint(reading).snapshots
+  const snapshots = checkpoint(reading, !storedId).snapshots
   const pruned = pruneDays(days, now)
   const since = led.since && led.since <= day ? led.since : Object.keys(pruned).sort()[0] || day
 
@@ -1169,6 +1173,7 @@ function applyUsage(led, { now = Date.now(), payload = null, profile = '', provi
     s.model = model
     s.profile = profile
     s.provider = provider
+    if (state?.coverageIncomplete) s.coverageIncomplete = true
     s.firstAt = prevS ? num(prevS.firstAt) || now : now
     s.lastAt = now
     sessions = pruneSessions({ ...sessions, [storedId]: s }, now)
@@ -1177,13 +1182,15 @@ function applyUsage(led, { now = Date.now(), payload = null, profile = '', provi
   return { ...led, days: pruned, rates, sessions, since, snapshots }
 }
 
+const hasRawUsage = event => event.type === 'session.usage' && !!event.payload &&
+  ['input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens', 'api_calls'].every(k => count(event.payload[k]))
+
 /** Use the raw counters carried alongside the UI projection by the canonical gateway. */
 function eventUsage(event) {
   const frame = event.payload
   if (!frame || !['session.usage', 'message.complete'].includes(event.type)) return null
   const ui = isObj(frame.usage) ? frame.usage : {}
-  if (event.type === 'session.usage' && [frame.input_tokens, frame.output_tokens,
-    frame.cache_read_tokens, frame.cache_write_tokens, frame.api_calls].every(count)) {
+  if (hasRawUsage(event)) {
     return { ...ui, model: textId(frame.model) || textId(ui.model), provider: textId(frame.provider),
       input: frame.input_tokens, output: frame.output_tokens, cache_read: frame.cache_read_tokens,
       cache_write: frame.cache_write_tokens, calls: frame.api_calls,
@@ -1196,8 +1203,12 @@ function eventUsage(event) {
 function applyUsageEvent(led, event, { profile = '', storedId = '', payload = null, now = Date.now() } = {}) {
   const sessionId = textId(event.session_id)
   if (!sessionId) return led
-  const key = streamKey(profile, sessionId)
+  const connection = textId(event.connectionId)
+  const key = streamKey(connection, sessionId)
+  // v1.2.0's profile-keyed checkpoints have no stable connection identity;
+  // don't pick one arbitrarily after a profile split. Existing totals stay put.
   const prev = led.snapshots[key]
+  const ownerProfile = textId(event.profile) || prev?.ownerProfile || ''
   const epoch = textId(event.replay_epoch) || textId(event.replayEpoch)
   const sequence = count(event.seq) ? event.seq : null
   const ordered = !!epoch && sequence != null
@@ -1212,46 +1223,90 @@ function applyUsageEvent(led, event, { profile = '', storedId = '', payload = nu
   if (prev?.epoch && ordered && !sameEpoch && event.replayed) return led
   const retiredEpochs = prev?.epoch && ordered && !sameEpoch
     ? [...(prev.retiredEpochs || []).slice(-3), prev.epoch] : prev?.retiredEpochs
+  // Focus atoms can refer to different chats during navigation. Only the
+  // gateway's metadata can bind an event stream to a durable conversation.
+  const binding = event.type === 'session.info' && !event.replayed && (ordered || !prev?.storedId)
+    ? textId(event.payload?.stored_session_id) : ''
+  const durableId = binding || prev?.storedId || storedId
+  storedId = conversationKey(connection, durableId)
   const save = state => ({ ...led, snapshots: putSnapshot(led, key, {
-    ...state, ...fence, epoch: ordered ? epoch : prev?.epoch, sequence: ordered ? sequence : prev?.sequence, retiredEpochs
+    ...state, ...fence, storedId: durableId, ownerProfile,
+    epoch: ordered ? epoch : prev?.epoch, sequence: ordered ? sequence : prev?.sequence, retiredEpochs
   }, now) })
 
   if (event.type === 'session.replay_gap') {
-    return markIncomplete(save({ ...prev, gap: true, pending: null }), storedId, now)
+    return markIncomplete(save({ ...prev, gap: true, pending: null, coverageIncomplete: true }), storedId, now)
   }
   if (event.type === 'session.info') {
     const hint = { model: textId(event.payload?.model), provider: textId(event.payload?.provider) }
-    if (!hint.model) return led
+    const authorityChanged = !!(prev?.epoch && ordered && !sameAuthority)
+    const gap = !!prev?.gap || authorityChanged
+    const saveInfo = patch => {
+      const coverageIncomplete = gap || !!prev?.coverageIncomplete
+      const next = save({ ...prev, ...patch, gap, coverageIncomplete })
+      return binding && coverageIncomplete
+        ? markIncomplete(next, storedId, now, { ...(prev?.active || hint), profile: ownerProfile || profile }) : next
+    }
+    if (!hint.model) return binding ? saveInfo({ pending: authorityChanged ? null : prev?.pending }) : led
     // The canonical local gateway evicts the agent before publishing the new
     // route as lazy. Its next agent starts with zero counters. The snapshot's
     // own usage may be persisted all-session data, so never book that frame.
-    const pending = ordered && event.payload.lazy === true && (!prev?.epoch || sameEpoch || prev.gap)
-      ? hint : sameEpoch && sameRoute(prev?.pending, hint) ? prev.pending : null
-    return save({ ...prev, hint, pending, gap: !!prev?.gap || !!(prev?.epoch && ordered && !sameEpoch) })
+    const pending = ordered && !event.replayed && event.payload.lazy === true && (!prev?.epoch || sameAuthority || prev.gap)
+      ? hint : sameAuthority && sameRoute(prev?.pending, hint) ? prev.pending : null
+    return saveInfo({ hint, pending })
   }
 
   const usage = eventUsage(event)
   if (!usage?.model) return led
   const cur = readUsage(usage)
-  if (!tokensOf(cur) && !prev?.reading) return led
+  const raw = hasRawUsage(event)
+  const first = !prev?.reading
+  const observedZero = raw && ordered && !event.replayed && !tokensOf(cur) && !cur.calls
+  if (first && !tokensOf(cur) && !cur.calls && !observedZero) return led
   const hint = prev?.hint?.model === usage.model ? prev.hint : null
   const routeOnWire = textId(usage.provider)
   const provider = routeOnWire === 'custom' && hint?.provider.startsWith('custom:') ? hint.provider
     : routeOnWire || hint?.provider || (prev?.active?.model === usage.model ? prev.active.provider : '')
   const route = { model: usage.model, provider }
-  const newRun = sameAuthority && sameRoute(prev?.pending, route)
+  const newRun = sameAuthority && !event.replayed && sameRoute(prev?.pending, route)
   // An unstamped projection must not consume a confirmed ordered boundary.
   if (prev?.pending && !ordered) return markIncomplete(led, storedId, now)
-  const first = !prev?.reading
-  const coverageUnknown = !!(prev?.gap || (prev?.epoch && ordered && !sameAuthority) || prev?.pending ||
-    (!first && !sameRoute(prev.active, route)))
-  const upgrading = first && (led.snapshots[`${sessionId}::${usage.model}`] || (!prev?.pending && tokensOf(led.sessions?.[storedId] || {})))
-  const next = applyUsage(led, { now, payload, profile, provider, sessionId, storedId, usage,
+  const before = prev?.reading
+  const sameCounterRoute = sameRoute(prev?.active, route)
+  // Metadata can advance the event fence before the first counter frame in
+  // the new epoch. Compare with the scope of the reading, not the watermark.
+  const sameCounterAuthority = !ordered || !before?.epoch || (before.epoch === epoch &&
+    (event.authority_epoch == null || before.authorityEpoch == null || event.authority_epoch === before.authorityEpoch))
+  const coverageUnknown = !!(prev?.gap || !sameCounterAuthority || (prev?.epoch && ordered && !sameAuthority) ||
+    prev?.pending || (!first && !sameCounterRoute))
+  const admission = textId(event.admission_id)
+  const claim = ordered && raw && count(generation) && count(event.authority_epoch) && admission
+    ? { generation, admission, authorityEpoch: event.authority_epoch, prompt: promptOf(cur), calls: cur.calls, output: cur.output } : null
+  const priorClaim = before?.claim
+  // The canonical gateway fences worker callbacks by the active claim. A new
+  // claim alone is just another turn; require a coherent rollback of its live
+  // raw counters. Unlike a lazy boundary, this does not prove a zero point.
+  const reset = !event.replayed && sameCounterAuthority && sameCounterRoute && !prev?.pending && claim && priorClaim &&
+    claim.authorityEpoch === priorClaim.authorityEpoch && claim.generation > priorClaim.generation &&
+    claim.admission !== priorClaim.admission && cur.calls < before.calls &&
+    claim.prompt < promptOf(before) && cur.output <= before.output &&
+    claim.calls < priorClaim.calls && claim.prompt < priorClaim.prompt && claim.output <= priorClaim.output
+  const rollback = before && (cur.calls < before.calls || cur.output < before.output || promptOf(cur) < promptOf(before))
+  // Route hints and gaps can justify skipping increments but cannot establish
+  // a lower baseline within the same counter authority.
+  if (before && !newRun && !reset && ((sameCounterAuthority && rollback) ||
+    (coverageUnknown && (!ordered || event.replayed || (prev?.gap && !raw))))) {
+    return markIncomplete(save({ ...prev, coverageIncomplete: true }), storedId, now)
+  }
+  return applyUsage(led, { now, payload, profile: ownerProfile || profile, provider, sessionId, storedId, usage,
+    // An idle/raw or projected tick can advance the totals without naming an
+    // execution. Preserve the last raw claim, including its own counters.
+    snapKey: key, prior: before, claim: claim || (sameCounterAuthority && sameCounterRoute && !newRun ? priorClaim : null),
     sequence: ordered ? sequence : prev?.sequence, epoch: ordered ? epoch : prev?.epoch,
-    state: { ...fence, hint: hint || prev?.hint, pending: null, gap: false, retiredEpochs },
-    newRun, baseline: !newRun && !!(coverageUnknown || upgrading),
+    state: { ...fence, storedId: durableId, ownerProfile, hint: hint || prev?.hint, pending: null, gap: false, retiredEpochs,
+      coverageIncomplete: prev?.coverageIncomplete },
+    newRun, baseline: !newRun && !!(coverageUnknown || (first && !observedZero) || reset),
     unverifiedRoute: !provider || provider === 'custom' || !!event.payload?.fallback_model })
-  return next
 }
 
 /** Rates for a legacy (v1, provider-less) bucket: its remembered rates, else a clearly borrowed price. */
@@ -1449,9 +1504,10 @@ async function getCatalog(sessionId) {
  * Owner profile of a session. Exact for the focused chat; other sessions fall
  * back to the gateway socket's profile (the SDK exposes no per-session owner).
  */
-function profileFor(sessionId) {
+function profileFor(connectionId, sessionId) {
   try {
-    if (sessionId && sessionId === host.state.focusedSessionId.get()) {
+    if (sessionId && sessionId === host.state.focusedSessionId.get() &&
+      connectionId === textId(host.state.focusedSessionOwner?.get()?.connectionId)) {
       return host.state.focusedSessionProfile.get() || host.state.profile.get() || ''
     }
     return host.state.profile.get() || ''
@@ -1460,45 +1516,23 @@ function profileFor(sessionId) {
   }
 }
 
-/**
- * Live (runtime) session id -> durable stored session id. Runtime ids change
- * every time a conversation is resumed; stored ids don't, so per-conversation
- * totals are keyed by the latter. Learned whenever a session is focused.
- */
-const storedIds = new Map()
-
-function learnStoredId() {
-  try {
-    const sid = host.state.focusedSessionId.get()
-    const stored = host.state.focusedStoredSessionId.get()
-    if (sid && stored) storedIds.set(sid, stored)
-  } catch {
-    /* older hosts: no stored id, per-conversation totals just stay empty */
-  }
-}
-
-function storedIdFor(sessionId) {
-  learnStoredId()
-  return storedIds.get(sessionId) || ''
-}
-
 /** Per-session serial queue: readings for one session commit in arrival order. */
 const chains = new Map()
 
 function enqueueEvent(event) {
   const sessionId = textId(event?.session_id)
   if (!sessionId) return null
-  const profile = textId(event.profile) || profileFor(sessionId)
-  const storedId = storedIdFor(sessionId)
+  const connection = textId(event.connectionId)
+  const queueKey = streamKey(connection, sessionId)
+  const profile = textId(event.profile) || profileFor(connection, sessionId)
   const now = Date.now()
-  const queueKey = streamKey(profile, sessionId)
   const prev = chains.get(queueKey) || Promise.resolve()
   const run = prev
     .then(async () => {
       // Catalog lookup supplies prices only, not the identity of the serving route.
       const payload = eventUsage(event) ? await getCatalog(sessionId) : null
       const led = $ledger.get()
-      const next = applyUsageEvent(led, event, { now, payload, profile, storedId })
+      const next = applyUsageEvent(led, event, { now, payload, profile })
       if (next !== led) saveLedger(next)
     })
     .catch(err => console.warn(`[${ID}] usage not recorded:`, err))
@@ -1594,6 +1628,7 @@ const $none = atom(null)
 function useLive() {
   const sessionId = useValue(host.state.focusedSessionId)
   const storedId = useValue(host.state.focusedStoredSessionId || $none)
+  const owner = useValue(host.state.focusedSessionOwner || $none)
   const rawUsage = useValue(host.state.focusedUsage)
   const stateModel = useValue(host.state.model)
   const led = useValue($ledger)
@@ -1606,8 +1641,9 @@ function useLive() {
       ? rawUsage
       : null
 
-  const hist = storedId && led.sessions ? led.sessions[storedId] : null
-  const stream = led.snapshots[streamKey(profileFor(sessionId), sessionId)]
+  const connection = textId(owner?.connectionId)
+  const hist = storedId ? led.sessions?.[conversationKey(connection, storedId)] : null
+  const stream = led.snapshots[streamKey(connection, sessionId)]
   const current = stream?.pending || stream?.active || stream?.hint
   const model = current?.model || (usage && usage.model) || (payload && payload.model) || stateModel || hist?.model || ''
   const provider = current ? current.provider : payload?.model === model ? textId(payload.provider) : hist?.model === model ? hist.provider : ''
@@ -2347,7 +2383,6 @@ export default {
       storage = null
       osApi = null
       chains.clear()
-      storedIds.clear()
     })
 
     ctx.i18n.register(I18N)
@@ -2361,11 +2396,6 @@ export default {
     // --- ledger intake -------------------------------------------------
     for (const type of ['session.info', 'session.usage', 'message.complete', 'session.replay_gap']) {
       ctx.onEvent(type, enqueueEvent)
-    }
-    learnStoredId()
-    if (host.state.focusedStoredSessionId) {
-      ctx.onDispose(host.state.focusedSessionId.listen(learnStoredId))
-      ctx.onDispose(host.state.focusedStoredSessionId.listen(learnStoredId))
     }
 
     // focusedUsage is for display only: it can contain restored conversation

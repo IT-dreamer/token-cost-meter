@@ -14,7 +14,7 @@ const atom = v => { let s = v; return { get: () => s, set: n => { s = n }, liste
 const noop = () => null
 const Badge = noop, Button = noop, Codicon = noop, SegmentedControl = noop, Tip = noop
 const cn = (...a) => a.filter(Boolean).join(' ')
-const host = { state: { focusedSessionId: { get: () => null, listen: () => () => {} }, focusedStoredSessionId: { get: () => null, listen: () => () => {} }, profile: { get: () => '' }, focusedSessionProfile: { get: () => '' } }, notify() {}, navigate(p) { globalThis.__nav.push(p); globalThis.window.location.hash = '#' + p }, request: async () => null }
+const host = { state: { focusedSessionId: atom(null), focusedStoredSessionId: atom(null), focusedSessionOwner: atom(null), focusedUsage: atom(null), model: atom(''), profile: atom(''), focusedSessionProfile: atom('') }, notify() {}, navigate(p) { globalThis.__nav.push(p); globalThis.window.location.hash = '#' + p }, request: async () => null }
 const queryClient = { fetchQuery: async q => q.queryFn(), getQueryData: () => null }
 const usePluginI18n = () => key => key, useQuery = () => ({}), useValue = value => value.get()
 const jsx = (type, props) => ({ type, props }), jsxs = jsx
@@ -23,11 +23,11 @@ const body = src
   .replace(/import \{[^}]*\} from '@hermes\/plugin-sdk'\n/, stub)
   .replace(/import \{ jsx, jsxs \} from 'react\/jsx-runtime'\n/, '')
 globalThis.__nav = []
-globalThis.window = { location: { hash: '' } }
+globalThis.window = { location: { hash: '' }, addEventListener() {}, removeEventListener() {} }
 const dir = mkdtempSync(join(process.env.TMPDIR || tmpdir(), 'tcm-'))
 const file = join(dir, 'plugin.mjs')
-writeFileSync(file, `${body}\nexport { LedgerPage, writeClipboard }; export const setOsApi = value => { osApi = value }\n`)
-const { __test: T, LedgerPage, writeClipboard, setOsApi } = await import(pathToFileURL(file).href)
+writeFileSync(file, `${body}\nexport { LedgerPage, writeClipboard, useLive, host }; export const setOsApi = value => { osApi = value }\n`)
+const { default: plugin, __test: T, LedgerPage, writeClipboard, useLive, host, setOsApi } = await import(pathToFileURL(file).href)
 
 test('clipboard writes through the SDK and never falls back to a private bridge', async () => {
   const writes = []
@@ -116,6 +116,178 @@ function rawFrame(seq, model, provider, { input = 100, output = 10, read = 50, w
 
 const switchTo = (seq, model, provider, lazy = true) => frame('session.info', seq, { model, provider, lazy })
 const liveLedger = (led, event, payload = null) => T.applyUsageEvent(led, event, { now: NOW, storedId: 'chat', payload })
+const fromZero = (model, provider) => liveLedger(T.emptyLedger(), switchTo(0, model, provider))
+
+test('a first reading only baselines; profile fallback and late storedId do not restart the stream', () => {
+  const step = (led, event, profile, storedId) => T.applyUsageEvent(led, event, { now: NOW, profile, storedId })
+  let led = step(T.emptyLedger(), rawFrame(1, 'A', 'openai', { input: 4000 }), 'fallback')
+  assert.deepEqual(led.days, {})
+  led = step(led, { ...rawFrame(2, 'A', 'openai', { input: 4200, calls: 2 }), profile: 'owner' }, 'owner', 'chat')
+  led = step(led, rawFrame(3, 'A', 'openai', { input: 4250, calls: 3 }), 'fallback', 'chat')
+  assert.deepEqual(T.summarize(led, () => true, null).rows.map(r => [r.profile, r.input, r.calls]), [['owner', 250, 2]])
+  assert.equal(led.sessions.chat.input, 250)
+  assert.equal(led.sessions.chat.coverageIncomplete, true)
+})
+
+test('a replayed lazy snapshot cannot arm full first-frame accounting', () => {
+  let led = liveLedger(T.emptyLedger(), { ...switchTo(1, 'A', 'openai'), replayed: true })
+  led = liveLedger(led, rawFrame(2, 'A', 'openai', { input: 1000 }))
+  led = liveLedger(led, rawFrame(3, 'A', 'openai', { input: 1020, calls: 2 }))
+  assert.equal(led.sessions.chat.input, 20)
+})
+
+test('an observed raw zero baseline counts the next delta without a coverage warning', () => {
+  let led = liveLedger(T.emptyLedger(), rawFrame(1, 'A', 'openai', { input: 0, output: 0, read: 0, calls: 0 }))
+  led = liveLedger(led, rawFrame(2, 'A', 'openai', { input: 20, output: 2 }))
+  assert.equal(led.sessions.chat.input, 20)
+  assert.notEqual(led.sessions.chat.coverageIncomplete, true)
+})
+
+test('upgrade leaves ambiguous profile-keyed checkpoints and historic charges untouched', () => {
+  let led = liveLedger(fromZero('A', 'openai'), rawFrame(1, 'A', 'openai', { input: 1000 }))
+  led = { ...led, snapshots: { '["stream","dev","s"]': Object.values(led.snapshots)[0] } }
+  const historic = led.days
+  const step = (l, seq, input) => T.applyUsageEvent(l, rawFrame(seq, 'A', 'openai', { input }), { profile: 'dev', now: NOW })
+  led = step(led, 2, 1100)
+  assert.equal(led.days, historic)
+  led = step(led, 3, 1125)
+  assert.equal(T.summarize(led, () => true, null).rows.reduce((sum, row) => sum + row.input, 0), 1025)
+})
+
+test('same-epoch canonical reset resumes below the old high-water mark', () => {
+  const exact = (seq, generation, input, output, calls) => ({
+    ...rawFrame(seq, 'A', 'openai', { generation, input, output, calls, read: 0 }), admission_id: `admission-${generation}`
+  })
+  let led = liveLedger(T.emptyLedger(), switchTo(0, 'A', 'openai'))
+  const initial = exact(1, 1, 1000, 100, 100)
+  led = liveLedger(led, initial)
+  led = liveLedger(led, frame('message.complete', 2, { usage: { ...initial.payload.usage, cache_read: 0, cache_write: 0 } }, 1))
+  const idle = rawFrame(3, 'A', 'openai', { input: 1100, output: 100, calls: 101, read: 0 })
+  delete idle.execution_generation
+  delete idle.authority_epoch
+  led = liveLedger(led, idle)
+  led = liveLedger(led, exact(4, 2, 10, 1, 1))
+  assert.equal(led.sessions.chat.input, 1100)
+  assert.equal(led.sessions.chat.coverageIncomplete, true)
+  assert.equal(liveLedger(led, exact(5, 1, 1110, 110, 102)), led)
+  for (let i = 2; i <= 60; i++) led = liveLedger(led, exact(i + 3, 2, i * 10, i, i))
+  assert.deepEqual([led.sessions.chat.input, led.sessions.chat.output, led.sessions.chat.calls], [1690, 159, 160])
+})
+
+test('replayed or projected regressions cannot establish a reset baseline', () => {
+  let led = liveLedger(T.emptyLedger(), switchTo(0, 'A', 'openai'))
+  const initial = { ...rawFrame(1, 'A', 'openai', { input: 1000, calls: 10 }), admission_id: 'before' }
+  const low = { ...rawFrame(2, 'A', 'openai', { input: 100, calls: 1 }), admission_id: 'after' }
+  led = liveLedger(led, initial)
+  led = liveLedger(led, { ...low, replayed: true })
+  led = liveLedger(led, { ...low, seq: 3, type: 'message.complete' })
+  led = liveLedger(led, { ...initial, seq: 4, execution_generation: 2, admission_id: 'after', payload: rawFrame(4, 'A', 'openai', { input: 1010, calls: 11 }).payload })
+  assert.equal(led.sessions.chat.input, 1010)
+})
+
+test('equal runtime IDs on distinct connections have independent baselines', () => {
+  let led = T.emptyLedger()
+  for (const [connectionId, input] of [['one', 1000], ['two', 2000]]) {
+    const step = (l, seq, value) => liveLedger(l, { ...rawFrame(seq, 'A', 'openai', { input: value }), connectionId })
+    led = step(led, 1, input)
+    led = step(led, 2, input + 10)
+  }
+  assert.deepEqual(Object.values(led.sessions).map(row => row.input), [10, 10])
+})
+
+test('a gap followed by a projected or replayed rollback does not rebill the old range', () => {
+  const raw = (seq, input, calls) => rawFrame(seq, 'A', 'openai', { input, calls })
+  for (const rollback of [{ ...raw(2, 100, 1), type: 'message.complete' }, { ...raw(2, 100, 1), replayed: true }, raw(2, 100, 1)]) {
+    let led = liveLedger(fromZero('A', 'openai'), raw(1, 1000, 10))
+    led = liveLedger(led, { type: 'session.replay_gap', session_id: 's', payload: { replay_epoch: 'wire-1' } })
+    led = liveLedger(led, rollback)
+    led = liveLedger(led, raw(3, 1010, 11))
+    led = liveLedger(led, raw(4, 1020, 12))
+    assert.deepEqual([led.sessions.chat.input, led.sessions.chat.calls], [1010, 11])
+  }
+})
+
+test('registered intake and meter use the focused connection, not a namesake runtime on another gateway', async () => {
+  const events = new Map(), storage = new Map(), disposers = []
+  const state = host.state
+  state.focusedSessionId.set('s')
+  state.focusedStoredSessionId.set('chat-a')
+  state.focusedSessionOwner.set({ connectionId: 'local', profile: 'dev' })
+  state.focusedSessionProfile.set('dev')
+  state.model.set('stale')
+  try {
+    plugin.register({ storage: { get: (k, fallback) => storage.get(k) ?? fallback, set: (k, v) => storage.set(k, v) },
+      onDispose: fn => disposers.push(fn), onEvent: (type, fn) => events.set(type, fn), i18n: { register() {} }, register() {} })
+    const info = switchTo(1, 'new-route', 'custom:x')
+    await events.get('session.info')({ ...info, connectionId: 'local', profile: 'dev', payload: { ...info.payload, stored_session_id: 'chat-a' } })
+    assert.deepEqual([useLive().model, useLive().provider], ['new-route', 'custom:x'])
+    await events.get('session.usage')({ ...rawFrame(2, 'new-route', 'custom:x'), connectionId: 'local', profile: 'dev' })
+    for (const [seq, input] of [[1, 1010], [2, 1020]]) {
+      await events.get('session.usage')({ ...rawFrame(seq, 'remote-model', 'openai', { input }), connectionId: 'remote', profile: 'ops' })
+    }
+    let ledger = storage.get('ledger.v2')
+    assert.deepEqual(Object.values(ledger.sessions).map(row => row.input), [100])
+    assert.equal(T.summarize(ledger, () => true, null).rows.find(r => r.profile === 'ops').input, 10)
+    // Focus IDs can momentarily describe different chats.
+    state.focusedStoredSessionId.set('chat-b')
+    await events.get('session.usage')({ ...rawFrame(3, 'new-route', 'custom:x', { input: 110 }), connectionId: 'local', profile: 'dev' })
+    state.focusedStoredSessionId.set('chat-a')
+    state.focusedSessionOwner.set({ connectionId: 'remote', profile: 'ops' })
+    state.focusedUsage.set({ model: 'remote-model', input: 1020, calls: 1 })
+    await events.get('session.info')({ ...frame('session.info', 3, { stored_session_id: 'chat-a' }), connectionId: 'remote', profile: 'ops' })
+    assert.equal(useLive().bucket.coverageIncomplete, true)
+    assert.equal(useLive().bucket.input, 0)
+    await events.get('session.usage')({ ...rawFrame(4, 'remote-model', 'openai', { input: 1050 }), connectionId: 'remote', profile: 'ops' })
+    ledger = storage.get('ledger.v2')
+    assert.deepEqual(Object.values(ledger.sessions).map(row => row.input), [110, 30])
+    assert.equal(useLive().bucket.input, 30)
+  } finally {
+    for (const dispose of disposers) dispose()
+    for (const [key, value] of Object.entries({ focusedSessionId: null, focusedStoredSessionId: null, focusedSessionOwner: null, focusedSessionProfile: '', focusedUsage: null, model: '' })) state[key].set(value)
+  }
+})
+
+test('changing a route hint cannot make a lower projection rebill old usage', () => {
+  for (const gap of [false, true]) {
+    let led = liveLedger(fromZero('A', 'custom:old'), rawFrame(1, 'A', 'custom', { input: 1000, calls: 10 }))
+    if (gap) led = liveLedger(led, { type: 'session.replay_gap', session_id: 's' })
+    led = liveLedger(led, switchTo(2, 'A', 'custom:new', false))
+    led = liveLedger(led, frame('message.complete', 3, { usage: { model: 'A', input: 100, output: 10, calls: 1 } }))
+    led = liveLedger(led, rawFrame(4, 'A', 'custom', { input: 1010, calls: 11 }))
+    led = liveLedger(led, rawFrame(5, 'A', 'custom', { input: 1020, calls: 12 }))
+    assert.deepEqual([led.sessions.chat.input, led.sessions.chat.calls], [1010, 11])
+  }
+})
+
+test('metadata-only session info preserves a same-authority lazy boundary after a gap', () => {
+  let led = liveLedger(fromZero('A', 'openai'), rawFrame(1, 'A', 'openai', { input: 1000, calls: 10 }))
+  led = liveLedger(led, { type: 'session.replay_gap', session_id: 's' })
+  led = liveLedger(led, switchTo(2, 'B', 'openai'))
+  led = liveLedger(led, frame('session.info', 3, { stored_session_id: 'chat' }))
+  led = liveLedger(led, rawFrame(4, 'B', 'openai', { input: 10, calls: 1 }))
+  led = liveLedger(led, rawFrame(5, 'B', 'openai', { input: 20, calls: 2 }))
+  assert.equal(led.sessions.chat.input, 1020)
+})
+
+test('a metadata-only frame in a new replay epoch cannot pin the old high-water mark', () => {
+  let led = liveLedger(fromZero('A', 'openai'), rawFrame(1, 'A', 'openai', { input: 1000, calls: 10 }))
+  led = liveLedger(led, { ...frame('session.info', 1, { stored_session_id: 'chat' }, 1), replay_epoch: 'wire-2' })
+  led = liveLedger(led, { ...rawFrame(2, 'A', 'openai', { input: 10, calls: 1 }), replay_epoch: 'wire-2' })
+  led = liveLedger(led, { ...rawFrame(3, 'A', 'openai', { input: 20, calls: 2 }), replay_epoch: 'wire-2' })
+  assert.equal(led.sessions.chat.input, 1010)
+})
+
+test('a gap and an unstamped or projected tick cannot erase authentic reset evidence', () => {
+  const exact = (seq, gen, input, calls) => ({ ...rawFrame(seq, 'A', 'openai', { generation: gen, input, calls }), admission_id: `turn-${gen}` })
+  for (const type of ['session.usage', 'message.complete']) {
+    let led = liveLedger(fromZero('A', 'openai'), exact(1, 1, 1000, 10))
+    led = liveLedger(led, { type: 'session.replay_gap', session_id: 's' })
+    led = liveLedger(led, { ...rawFrame(2, 'A', 'openai', { generation: 1, input: 1000, calls: 10 }), type })
+    led = liveLedger(led, exact(3, 2, 10, 1))
+    led = liveLedger(led, exact(4, 2, 20, 2))
+    assert.deepEqual([led.sessions.chat.input, led.sessions.chat.calls], [1010, 11])
+  }
+})
 
 test('A → B → A → C → B → D: each run is counted once; delayed frames cannot change price or route', () => {
   const suppliers = ['vendor-a', 'vendor-b', 'other-a', 'vendor-c', 'vendor-b', 'vendor-d']
@@ -160,11 +332,11 @@ test('same model on another custom line uses the confirmed provider, not the cur
 test('rounding cannot make the ledger invent a reset or cache write', () => {
   const first = rawFrame(1, 'A', 'openai', { input: 1000, read: 8000, write: 1000 })
   const second = rawFrame(2, 'A', 'openai', { input: 1010, read: 8000, write: 1000, calls: 2 })
-  let led = liveLedger(T.emptyLedger(), first)
+  let led = liveLedger(fromZero('A', 'openai'), first)
   led = liveLedger(led, second)
   assert.deepEqual([led.sessions.chat.input, led.sessions.chat.cacheRead, led.sessions.chat.cacheWrite], [1010, 8000, 1000])
   const projected = [first, second].map(e => ({ ...e, payload: { usage: e.payload.usage } }))
-  led = projected.reduce((l, e) => liveLedger(l, e), T.emptyLedger())
+  led = projected.reduce((l, e) => liveLedger(l, e), fromZero('A', 'openai'))
   assert.equal(led.sessions.chat.input, 10_010)
   assert.equal(led.sessions.chat.cacheUnknown, 10_010)
   assert.equal(led.sessions.chat.pricedTokens, 0)
@@ -172,7 +344,7 @@ test('rounding cannot make the ledger invent a reset or cache write', () => {
 })
 
 test('a route change without a confirmed reset establishes a baseline, not a second bill', () => {
-  let led = liveLedger(T.emptyLedger(), rawFrame(1, 'A', 'openai'))
+  let led = liveLedger(fromZero('A', 'openai'), rawFrame(1, 'A', 'openai'))
   led = liveLedger(led, switchTo(2, 'B', 'anthropic', false))
   led = liveLedger(led, rawFrame(3, 'B', 'anthropic', { input: 200, calls: 2 }))
   assert.equal(led.sessions.chat.input, 100)
@@ -182,7 +354,7 @@ test('a route change without a confirmed reset establishes a baseline, not a sec
 })
 
 test('regression on the same route without a boundary is not booked as a reset', () => {
-  let led = liveLedger(T.emptyLedger(), rawFrame(1, 'A', 'openai'))
+  let led = liveLedger(fromZero('A', 'openai'), rawFrame(1, 'A', 'openai'))
   led = liveLedger(led, rawFrame(2, 'A', 'openai', { input: 50, read: 0 }))
   assert.equal(led.sessions.chat.input, 100)
   assert.equal(led.sessions.chat.coverageIncomplete, true)
@@ -191,7 +363,7 @@ test('regression on the same route without a boundary is not booked as a reset',
 })
 
 test('a replay gap preserves earlier charges and refuses the first ambiguous snapshot', () => {
-  let led = liveLedger(T.emptyLedger(), rawFrame(1, 'A', 'openai'))
+  let led = liveLedger(fromZero('A', 'openai'), rawFrame(1, 'A', 'openai'))
   led = liveLedger(led, { type: 'session.replay_gap', session_id: 's', payload: { replay_epoch: 'wire-1', latest_seq: 5 } })
   led = liveLedger(led, rawFrame(6, 'A', 'openai', { input: 500 }))
   assert.equal(led.sessions.chat.input, 100)
@@ -199,7 +371,7 @@ test('a replay gap preserves earlier charges and refuses the first ambiguous sna
 })
 
 test('a conversation priced from more than one publisher says so instead of naming one', () => {
-  let led = liveLedger(T.emptyLedger(), rawFrame(1, 'gpt-6.2-sol', 'custom:x'),
+  let led = liveLedger(fromZero('gpt-6.2-sol', 'custom:x'), rawFrame(1, 'gpt-6.2-sol', 'custom:x'),
     { providers: [{ slug: 'openai', pricing: { 'gpt-6.2-sol': { input: '$2', output: '$8', cache: '$1' } } }] })
   led = liveLedger(led, switchTo(2, 'DeepSeek-V4.1-Flash', 'custom:x'))
   led = liveLedger(led, rawFrame(3, 'DeepSeek-V4.1-Flash', 'custom:x'))
@@ -212,7 +384,7 @@ test('a conversation priced from more than one publisher says so instead of nami
 
 test('cache hit rate survives a model switch: known split only, marked when partial', () => {
   // A: 800 read / 200 fresh. B: split unknown (projection only). A again: 900 read / 100 fresh.
-  let led = liveLedger(T.emptyLedger(), rawFrame(1, 'A', 'openai', { input: 200, read: 800 }))
+  let led = liveLedger(fromZero('A', 'openai'), rawFrame(1, 'A', 'openai', { input: 200, read: 800 }))
   led = liveLedger(led, switchTo(2, 'B', 'openai'))
   led = liveLedger(led, { ...rawFrame(3, 'B', 'openai'), payload: { usage: { model: 'B', input: 400, prompt: 400, output: 10, calls: 1 } } })
   led = liveLedger(led, switchTo(4, 'A', 'openai'))
@@ -227,7 +399,7 @@ test('cache hit rate survives a model switch: known split only, marked when part
 })
 
 test('a multi-model conversation tracks each model separately for the hover breakdown', () => {
-  let led = liveLedger(T.emptyLedger(), rawFrame(1, 'A', 'openai'))
+  let led = liveLedger(fromZero('A', 'openai'), rawFrame(1, 'A', 'openai'))
   led = liveLedger(led, switchTo(2, 'B', 'openai'))
   led = liveLedger(led, rawFrame(3, 'B', 'openai', { input: 300, read: 100 }))
   const b = led.sessions.chat

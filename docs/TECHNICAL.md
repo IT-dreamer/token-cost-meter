@@ -103,12 +103,27 @@ to check that the snapshot is reproducible.
 
 ## The ledger
 
-Gateway counters are cumulative per live agent. The ledger tracks the ordered
-session stream and starts from zero only at a confirmed agent boundary. A model
-returning later in the same conversation is a new run, not a continuation of
-its old counters. Replays are fenced; ambiguous boundaries or replay gaps can
-leave the ledger incomplete rather than double-counting. Totals are kept for
-400 local calendar days and bucketed by **profile + provider + model**.
+Gateway counters are cumulative per live agent. The ledger serializes events
+and keeps checkpoints by **Desktop connection + runtime session ID**, not by
+the focus-dependent profile fallback. Totals are kept for 400 local calendar
+days and bucketed by **profile + provider + model**.
+
+Conversation totals are scoped to the connection and the durable session ID
+announced by `session.info`. Until that binding is known, increments go only
+to the dated ledger and the conversation's coverage is marked partial once
+it is identified. Focus changes cannot bind a runtime to a different chat.
+Old unscoped conversation buckets remain on disk but are not mixed into
+connection-scoped views, since their originating connection is unknown.
+
+An unknown first reading is a baseline only. The ledger counts from zero if
+it observes a raw zero reading or a live, ordered lazy-agent boundary. On the
+same route and replay epoch, a live raw reading stamped with a newer canonical
+execution claim can replace the baseline when both prompt tokens and API calls
+roll back and output does not increase. That reading is not charged; only
+subsequent increments are. A turn stamp alone, a projection, or a replay is
+not reset evidence. Without this evidence the ledger preserves the high-water
+mark and may remain incomplete rather than double-counting. Old profile-keyed
+checkpoints are not reused, and previously booked amounts are not rewritten.
 
 **Costs are settled when recorded.** Each delta is priced at that moment with the
 provider identified by the usage stream, not the selection returned by
