@@ -969,6 +969,56 @@ function newBucket({ legacy = false, model, profile = '', provider = '' }) {
 
 const isObj = v => !!v && typeof v === 'object' && !Array.isArray(v)
 
+/**
+ * Add two buckets that describe the same conversation. A v1.2.1 local write split
+ * one conversation across two keys; the pane reads it as one total instead of
+ * showing whichever half happens to match (issue #14).
+ */
+function mergeBuckets(a, b) {
+  if (!isObj(a)) return b
+  if (!isObj(b)) return a
+  const newer = num(b.lastAt) >= num(a.lastAt) ? b : a
+  const older = newer === b ? a : b
+  const out = { ...older, ...newer }
+  for (const key of ['input', 'output', 'cacheRead', 'cacheWrite', 'cacheUnknown', 'calls',
+    'pricedTokens', 'unpricedTokens', 'saved', 'cost']) {
+    out[key] = num(a[key]) + num(b[key])
+  }
+  const sources = { ...(isObj(a.sources) ? a.sources : {}) }
+  for (const [kind, tokens] of Object.entries(isObj(b.sources) ? b.sources : {})) {
+    if (num(tokens)) sources[kind] = num(sources[kind]) + num(tokens)
+  }
+  const byModel = { ...(isObj(a.byModel) ? a.byModel : {}) }
+  for (const [model, row] of Object.entries(isObj(b.byModel) ? b.byModel : {})) {
+    const prev = byModel[model] || { tokens: 0, cost: 0, priced: 0 }
+    byModel[model] = {
+      tokens: num(prev.tokens) + num(row?.tokens),
+      cost: num(prev.cost) + num(row?.cost),
+      priced: num(prev.priced) + num(row?.priced)
+    }
+  }
+  out.sources = sources
+  out.byModel = byModel
+  out.models = [...new Set([
+    ...(older.models || (older.model ? [older.model] : [])),
+    ...(newer.models || (newer.model ? [newer.model] : []))
+  ])]
+  out.cacheEstimated = !!(a.cacheEstimated || b.cacheEstimated)
+  out.legacy = !!(a.legacy && b.legacy)
+  const firsts = [a.firstAt, b.firstAt].map(num).filter(Boolean)
+  out.firstAt = firsts.length ? Math.min(...firsts) : undefined
+  out.lastAt = Math.max(num(a.lastAt), num(b.lastAt))
+  out.coverageIncomplete = !!(a.coverageIncomplete || b.coverageIncomplete)
+  return out
+}
+
+/** One conversation's bucket, folding every key shape it was written under. */
+function conversationBucket(sessions, connectionId, storedId) {
+  const found = conversationKeys(connectionId, storedId).map(key => sessions?.[key]).filter(isObj)
+  if (found.length < 2) return found[0] || null
+  return found.reduce((left, right) => mergeBuckets(left, right))
+}
+
 /** v1 stored tokens only, keyed by model, and re-priced them on every read. */
 function migrateV1(raw, now) {
   const led = emptyLedger()
@@ -1084,10 +1134,46 @@ const streamKey = (connectionId, sessionId) => JSON.stringify(['runtime', connec
 const conversationKey = (connectionId, storedId) => !storedId || !connectionId ? storedId
   : JSON.stringify(['conversation', connectionId, storedId])
 const textId = value => typeof value === 'string' ? value.trim() : ''
+/**
+ * One identity for the primary connection. The gateway stamps its frames with
+ * `connectionId: "local"`, while the renderer's owner hint reports that same
+ * connection as absent (`connectionId: null`, `store/session.ts`). Both sides key
+ * their buckets on this value, so a disagreement leaves a bucket the gateway
+ * wrote unreachable from the pane (issue #14).
+ */
+const localConnection = value => (textId(value) === 'local' ? '' : textId(value))
+/**
+ * Every key one conversation may live under: the current shape first, then the
+ * connection-qualified shape a v1.2.1 local write left behind. A named remote
+ * connection never borrows the local buckets.
+ */
+const conversationKeys = (connectionId, storedId) => {
+  if (!storedId) return []
+  const primary = conversationKey(connectionId, storedId)
+  return connectionId ? [primary] : [primary, conversationKey('local', storedId)]
+}
+/** The stream checkpoints a session may hold, one per key shape it was written under. */
+const sessionStreams = (snapshots, connectionId, sessionId) => {
+  const keys = connectionId ? [streamKey(connectionId, sessionId)]
+    : [streamKey('', sessionId), streamKey('local', sessionId)]
+  return [...new Set(keys)].map(key => snapshots?.[key]).filter(isObj)
+}
 const count = value => Number.isSafeInteger(value) && value >= 0
 const promptOf = b => num(b.input) + num(b.cacheRead) + num(b.cacheWrite)
 const sameRoute = (a, b) => a?.model === b?.model && a?.provider === b?.provider
 const putSnapshot = (led, key, value, at) => pruneSnapshots({ ...led.snapshots, [key]: { ...value, at } }, at)
+
+/**
+ * Write a checkpoint and retire a key it was adopted from in one immutable step.
+ * Only called when a new checkpoint is actually committed, so a frame that is
+ * dropped for ordering never costs the stream its old checkpoint.
+ */
+function withSnapshot(led, key, value, at, dropKey) {
+  const snapshots = putSnapshot(led, key, value, at)
+  if (!dropKey || dropKey === key || !snapshots[dropKey]) return { ...led, snapshots }
+  const { [dropKey]: _handedOver, ...rest } = snapshots
+  return { ...led, snapshots: rest }
+}
 
 function markIncomplete(led, storedId, now, init = { model: '' }) {
   if (!storedId || led.sessions?.[storedId]?.coverageIncomplete) return led
@@ -1097,7 +1183,7 @@ function markIncomplete(led, storedId, now, init = { model: '' }) {
 
 /** Fold the positive delta of one confirmed cumulative-counter stream. */
 function applyUsage(led, { now = Date.now(), payload = null, profile = '', provider = '', sessionId, storedId = '', usage,
-  snapKey = streamKey('', sessionId), prior = led.snapshots[snapKey]?.reading,
+  snapKey = streamKey('', sessionId), dropKey = null, prior = led.snapshots[snapKey]?.reading,
   sequence, epoch, state, claim, newRun = false, baseline = false, unverifiedRoute = false }) {
   if (!sessionId || !usage) return led
   const model = String(usage.model || '').trim()
@@ -1107,10 +1193,10 @@ function applyUsage(led, { now = Date.now(), payload = null, profile = '', provi
   const gatewayCost =
     typeof usage.cost_usd === 'number' && Number.isFinite(usage.cost_usd) && usage.cost_usd >= 0 ? usage.cost_usd : null
   const prev = newRun ? null : prior
-  const checkpoint = (reading, incomplete = false) => ({ ...led, snapshots: putSnapshot(led, snapKey, {
+  const checkpoint = (reading, incomplete = false) => withSnapshot(led, snapKey, {
     ...state, epoch, sequence, active: { model, provider }, reading,
     coverageIncomplete: !!(state?.coverageIncomplete || incomplete)
-  }, now) })
+  }, now, dropKey)
   const reading = { ...cur, costUsd: gatewayCost, claim, epoch, authorityEpoch: state?.authorityEpoch }
   const promptDelta = promptOf(cur) - promptOf(prev || {})
   const output = cur.output - num(prev?.output)
@@ -1203,11 +1289,18 @@ function eventUsage(event) {
 function applyUsageEvent(led, event, { profile = '', storedId = '', payload = null, now = Date.now() } = {}) {
   const sessionId = textId(event.session_id)
   if (!sessionId) return led
-  const connection = textId(event.connectionId)
+  const connection = localConnection(event.connectionId)
   const key = streamKey(connection, sessionId)
   // v1.2.0's profile-keyed checkpoints have no stable connection identity;
   // don't pick one arbitrarily after a profile split. Existing totals stay put.
-  const prev = led.snapshots[key]
+  const checkpoint = led.snapshots[key]
+  // A build that keyed the primary connection as `"local"` left the same stream under
+  // another key, and it is the only place its durable conversation binding survives.
+  // Adopt it as the previous checkpoint instead of starting a new one (a fresh start
+  // re-baselines the frame), and inherit the binding when our own checkpoint has none.
+  const legacyKey = connection ? null : streamKey('local', sessionId)
+  const legacy = legacyKey ? led.snapshots[legacyKey] : null
+  const prev = checkpoint || legacy || null
   const ownerProfile = textId(event.profile) || prev?.ownerProfile || ''
   const epoch = textId(event.replay_epoch) || textId(event.replayEpoch)
   const sequence = count(event.seq) ? event.seq : null
@@ -1227,12 +1320,14 @@ function applyUsageEvent(led, event, { profile = '', storedId = '', payload = nu
   // gateway's metadata can bind an event stream to a durable conversation.
   const binding = event.type === 'session.info' && !event.replayed && (ordered || !prev?.storedId)
     ? textId(event.payload?.stored_session_id) : ''
-  const durableId = binding || prev?.storedId || storedId
+  const durableId = binding || textId(prev?.storedId) || textId(legacy?.storedId) || storedId
+  // Once this checkpoint carries an identity, the old key is redundant.
+  const adoptedKey = legacyKey && textId(durableId) ? legacyKey : null
   storedId = conversationKey(connection, durableId)
-  const save = state => ({ ...led, snapshots: putSnapshot(led, key, {
+  const save = state => withSnapshot(led, key, {
     ...state, ...fence, storedId: durableId, ownerProfile,
     epoch: ordered ? epoch : prev?.epoch, sequence: ordered ? sequence : prev?.sequence, retiredEpochs
-  }, now) })
+  }, now, adoptedKey)
 
   if (event.type === 'session.replay_gap') {
     return markIncomplete(save({ ...prev, gap: true, pending: null, coverageIncomplete: true }), storedId, now)
@@ -1301,7 +1396,7 @@ function applyUsageEvent(led, event, { profile = '', storedId = '', payload = nu
   return applyUsage(led, { now, payload, profile: ownerProfile || profile, provider, sessionId, storedId, usage,
     // An idle/raw or projected tick can advance the totals without naming an
     // execution. Preserve the last raw claim, including its own counters.
-    snapKey: key, prior: before, claim: claim || (sameCounterAuthority && sameCounterRoute && !newRun ? priorClaim : null),
+    snapKey: key, dropKey: adoptedKey, prior: before, claim: claim || (sameCounterAuthority && sameCounterRoute && !newRun ? priorClaim : null),
     sequence: ordered ? sequence : prev?.sequence, epoch: ordered ? epoch : prev?.epoch,
     state: { ...fence, storedId: durableId, ownerProfile, hint: hint || prev?.hint, pending: null, gap: false, retiredEpochs,
       coverageIncomplete: prev?.coverageIncomplete },
@@ -1507,7 +1602,7 @@ async function getCatalog(sessionId) {
 function profileFor(connectionId, sessionId) {
   try {
     if (sessionId && sessionId === host.state.focusedSessionId.get() &&
-      connectionId === textId(host.state.focusedSessionOwner?.get()?.connectionId)) {
+      connectionId === localConnection(host.state.focusedSessionOwner?.get()?.connectionId)) {
       return host.state.focusedSessionProfile.get() || host.state.profile.get() || ''
     }
     return host.state.profile.get() || ''
@@ -1522,7 +1617,7 @@ const chains = new Map()
 function enqueueEvent(event) {
   const sessionId = textId(event?.session_id)
   if (!sessionId) return null
-  const connection = textId(event.connectionId)
+  const connection = localConnection(event.connectionId)
   const queueKey = streamKey(connection, sessionId)
   const profile = textId(event.profile) || profileFor(connection, sessionId)
   const now = Date.now()
@@ -1683,9 +1778,10 @@ function useLive() {
       ? rawUsage
       : null
 
-  const connection = textId(owner?.connectionId)
-  const hist = storedId ? led.sessions?.[conversationKey(connection, storedId)] : null
-  const stream = led.snapshots[streamKey(connection, sessionId)]
+  const connection = localConnection(owner?.connectionId)
+  const hist = storedId ? conversationBucket(led.sessions, connection, storedId) : null
+  const stream = sessionStreams(led.snapshots, connection, sessionId)
+    .sort((left, right) => num(right.at) - num(left.at))[0]
   const current = stream?.pending || stream?.active || stream?.hint
   const model = current?.model || (usage && usage.model) || (payload && payload.model) || stateModel || hist?.model || ''
   const provider = current ? current.provider : payload?.model === model ? textId(payload.provider) : hist?.model === model ? hist.provider : ''
@@ -1693,9 +1789,12 @@ function useLive() {
   const bucket = usage ? readUsage(usage) : null
   const gatewayHit = usage && typeof usage.cache_hit_pct === 'number' ? usage.cache_hit_pct : null
 
-  if (recorded) return {
+  // A persisted row without a price is not a price of zero: the gateway records
+  // routes it cannot bill (`cost_status: "unknown"`), and returning that row
+  // early would hide a bucket the ledger already settled (issue #14).
+  if (recorded?.pricedTokens) return {
     bucket: recorded, cacheHitPct: hitPctOf(recorded), cachePctEstimated: false,
-    cost: recorded.pricedTokens ? recorded.cost : null, costSource: 'recorded',
+    cost: recorded.cost, costSource: 'recorded',
     model: model || recorded.models[0], models: recorded.models, byModel: recorded.byModel,
     provider: provider || null, providerUnknown: !provider,
     rates: resolved.rates, billing: resolved.billing, saved: null, usage
@@ -1731,12 +1830,20 @@ function useLive() {
     }
   }
 
+  // No bucket yet (a new conversation, or one older than the plugin): price the
+  // live counters rather than showing nothing. Ledger totals only cover what the
+  // desktop observed, but a missing bucket must not mean "no price" (issue #14).
+  const gatewayCost = usage && typeof usage.cost_usd === 'number' && Number.isFinite(usage.cost_usd) && usage.cost_usd >= 0
+    ? usage.cost_usd : null
+  const computed = resolved.rates ? costOf(bucket, resolved.rates) : null
+  const liveCost = gatewayCost ?? (computed ? computed.total : null)
+
   return {
     bucket,
     cacheHitPct: gatewayHit != null ? gatewayHit : bucket ? hitPctOf(bucket) : null,
-    cost: null,
-    costSource: 'none',
-    foreignSlug: null,
+    cost: liveCost,
+    costSource: liveCost == null ? 'none' : gatewayCost != null ? 'gateway' : resolved.origin,
+    foreignSlug: resolved.foreignSlug ?? null,
     model,
     models: [model].filter(Boolean),
     byModel: {},
@@ -1747,7 +1854,7 @@ function useLive() {
     providerUnknown: !provider,
     rates: resolved.rates,
     billing: resolved.billing,
-    saved: null,
+    saved: computed && bucket ? cacheSavings(bucket.cacheRead, resolved.rates) : null,
     usage
   }
 }
@@ -2503,11 +2610,16 @@ export const __test = {
   PANE_DATA,
   applyUsage,
   bundledLookup,
+  conversationBucket,
+  conversationKey,
+  conversationKeys,
   csvCell,
   daysAgoKey,
   dayKey,
   emptyLedger,
   applyUsageEvent,
+  localConnection,
+  mergeBuckets,
   persistedBucket,
   hitPctOf,
   enqueueEvent,
@@ -2523,6 +2635,7 @@ export const __test = {
   readStoredLedger,
   readUsage,
   resolveRates,
+  sessionStreams,
   billingRule,
   summarize,
   $ledger

@@ -16,7 +16,8 @@ const Badge = noop, Button = noop, Codicon = noop, SegmentedControl = noop, Tip 
 const cn = (...a) => a.filter(Boolean).join(' ')
 const host = { state: { focusedSessionId: atom(null), focusedStoredSessionId: atom(null), focusedSessionOwner: atom(null), focusedUsage: atom(null), model: atom(''), profile: atom(''), focusedSessionProfile: atom('') }, notify() {}, navigate(p) { globalThis.__nav.push(p); globalThis.window.location.hash = '#' + p }, request: async () => null }
 const queryClient = { fetchQuery: async q => q.queryFn(), getQueryData: () => null }
-const usePluginI18n = () => key => key, useQuery = () => ({}), useValue = value => value.get()
+const usePluginI18n = () => key => key, useValue = value => value.get()
+const useQuery = query => ({ data: (globalThis.__queryData || {})[JSON.stringify(query?.queryKey)], isError: false, isLoading: false })
 const jsx = (type, props) => ({ type, props }), jsxs = jsx
 `
 const body = src
@@ -795,6 +796,180 @@ test('ledgers saved before this change load with an empty sessions map', () => {
   const store = { get: k => (k === 'ledger.v2' ? { v: 2, days: {}, rates: {}, snapshots: {} } : null) }
   const { ledger } = T.readStoredLedger(store)
   assert.deepEqual(ledger.sessions, {})
+})
+
+test('the gateway connection "local" and an absent owner hint share one conversation bucket (issue #14)', () => {
+  assert.equal(T.localConnection('local'), '')
+  assert.equal(T.localConnection(' remote '), 'remote')
+  assert.equal(T.localConnection(null), '')
+  assert.equal(T.localConnection(undefined), '')
+  assert.equal(T.localConnection(''), '')
+  assert.deepEqual(T.conversationKeys('', 'chat'), ['chat', JSON.stringify(['conversation', 'local', 'chat'])])
+  assert.deepEqual(T.conversationKeys('remote', 'chat'), [JSON.stringify(['conversation', 'remote', 'chat'])])
+  assert.deepEqual(T.conversationKeys('', ''), [])
+
+  // The gateway stamps every local frame with `connectionId: "local"`; the pane's
+  // owner hint reports the same connection as absent. Both must key the same bucket.
+  const stamped = (seq, input) => ({ ...rawFrame(seq, 'A', 'openai', { input }), connectionId: 'local' })
+  let led = T.applyUsageEvent(T.emptyLedger(), stamped(1, 1000), { profile: 'dev', storedId: 'chat', now: NOW })
+  led = T.applyUsageEvent(led, stamped(2, 1010), { profile: 'dev', storedId: 'chat', now: NOW })
+  assert.deepEqual(Object.keys(led.sessions), ['chat'])
+  assert.deepEqual(Object.keys(led.snapshots), [JSON.stringify(['runtime', '', 's'])])
+  // the pane's own lookup (owner hint: null → '') finds it, a remote gateway's does not
+  assert.equal(T.conversationBucket(led.sessions, '', 'chat').input, 10)
+  assert.equal(T.conversationBucket(led.sessions, 'remote', 'chat'), null)
+})
+
+test('a checkpoint written under the old "local" key is adopted, not re-baselined (issue #14)', () => {
+  // The previous build left this stream under ["runtime","local",sid] with the
+  // durable conversation already bound. A fresh checkpoint would lose that binding.
+  let led = T.applyUsageEvent(T.emptyLedger(), rawFrame(1, 'A', 'openai', { input: 1000 }),
+    { profile: 'dev', storedId: 'chat', now: NOW })
+  const currentKey = Object.keys(led.snapshots)[0]
+  const legacyKey = JSON.stringify(['runtime', 'local', 's'])
+  led = { ...led, snapshots: { [legacyKey]: led.snapshots[currentKey] } }
+
+  // next frame, stamped "local" as the gateway does, with no stored id in hand
+  led = T.applyUsageEvent(led, { ...rawFrame(3, 'A', 'openai', { input: 1030 }), connectionId: 'local' },
+    { profile: 'dev', now: NOW })
+
+  assert.deepEqual(Object.keys(led.snapshots), [currentKey])
+  // adopted: the delta books into the same conversation instead of re-baselining
+  assert.equal(led.sessions.chat.input, 30)
+  assert.equal(led.snapshots[currentKey].storedId, 'chat')
+})
+
+test('a checkpoint that lost its conversation binding inherits it from the old key (issue #14)', () => {
+  // The new-shape checkpoint was already written by a build that could not bind it.
+  let led = T.applyUsageEvent(T.emptyLedger(), rawFrame(1, 'A', 'openai', { input: 1000 }),
+    { profile: 'dev', now: NOW })
+  assert.deepEqual(led.sessions, {})
+  const currentKey = Object.keys(led.snapshots)[0]
+  const legacyKey = JSON.stringify(['runtime', 'local', 's'])
+  led = { ...led, snapshots: { ...led.snapshots, [legacyKey]: { ...led.snapshots[currentKey], storedId: 'chat' } } }
+
+  led = T.applyUsageEvent(led, { ...rawFrame(3, 'A', 'openai', { input: 1030 }), connectionId: 'local' },
+    { profile: 'dev', now: NOW })
+
+  // the binding moves onto the live checkpoint and the old key is retired
+  assert.deepEqual(Object.keys(led.snapshots), [currentKey])
+  assert.equal(led.snapshots[currentKey].storedId, 'chat')
+  assert.equal(led.sessions.chat.input, 30)
+})
+
+test('a conversation split across both key shapes is read as one total (issue #14)', () => {
+  const bucket = (input, cost, lastAt, extra = {}) => ({
+    input, output: 0, cacheRead: 0, cacheWrite: 0, cacheUnknown: 0, calls: 1,
+    cost, pricedTokens: input, unpricedTokens: 0, saved: 0, legacy: false,
+    model: 'A', profile: 'dev', provider: 'openai', sources: { live: input },
+    byModel: { A: { tokens: input, cost, priced: input } }, models: ['A'],
+    firstAt: lastAt, lastAt, ...extra
+  })
+  // v1.2.1 wrote the connection-qualified key while an upgrade had left the bare one.
+  const sessions = {
+    chat: bucket(500, 0.25, NOW - 5000, { coverageIncomplete: true }),
+    [JSON.stringify(['conversation', 'local', 'chat'])]: bucket(1000, 0.5, NOW, { model: 'A' })
+  }
+  const merged = T.conversationBucket(sessions, '', 'chat')
+  assert.deepEqual(
+    [merged.input, merged.pricedTokens, merged.unpricedTokens, merged.cost, merged.calls],
+    [1500, 1500, 0, 0.75, 2]
+  )
+  assert.equal(merged.lastAt, NOW)
+  assert.equal(merged.firstAt, NOW - 5000)
+  assert.equal(merged.coverageIncomplete, true)
+  assert.deepEqual(merged.sources, { live: 1500 })
+  assert.deepEqual(merged.byModel.A, { tokens: 1500, cost: 0.75, priced: 1500 })
+  // a single bucket is returned untouched, and a remote connection never merges local ones
+  assert.equal(T.conversationBucket({ chat: sessions.chat }, '', 'chat').input, 500)
+  assert.equal(T.conversationBucket(sessions, 'remote', 'chat'), null)
+})
+
+test('a persisted row without a price falls through to the ledger (issue #14)', async () => {
+  const priced = { ...T.emptyLedger() }
+  priced.sessions.chat = {
+    input: 1000, output: 0, cacheRead: 0, cacheWrite: 0, cacheUnknown: 0, calls: 2,
+    cost: 0.75, pricedTokens: 1000, unpricedTokens: 0, saved: 0, legacy: false,
+    model: 'A', profile: 'dev', provider: 'openai', sources: { live: 1000 },
+    byModel: {}, models: ['A'], firstAt: NOW - 1000, lastAt: NOW
+  }
+  const storage = new Map([['ledger.v2', priced]])
+  const disposers = []
+  const rows = unpriced => ({
+    version: 1, profile: 'dev', sessionId: 'chat',
+    rows: [{ model: 'A', provider: 'openai', input: 1000, output: 0, cacheRead: 0, cacheWrite: 0, calls: 2,
+      recordedCost: unpriced ? 0 : 2.5, unpricedTokens: unpriced ? 1000 : 0 }]
+  })
+  const key = JSON.stringify(['token-cost-meter', 'persisted-usage-v1', 'dev', 's', 'chat'])
+  try {
+    plugin.register({
+      storage: { get: (k, fallback) => storage.get(k) ?? fallback, set: (k, v) => storage.set(k, v) },
+      rest: async () => rows(true),
+      onDispose: fn => disposers.push(fn), onEvent() {}, i18n: { register() {} }, register() {}
+    })
+    host.state.focusedSessionId.set('s')
+    host.state.focusedStoredSessionId.set('chat')
+    host.state.focusedSessionOwner.set(null)
+    host.state.focusedSessionProfile.set('dev')
+    host.state.focusedUsage.set({ model: 'A', provider: 'openai', input: 1000, calls: 2 })
+
+    // The gateway recorded the route as unbillable (`cost_status: "unknown"`):
+    // the ledger's settled amount must win instead of the row's zero.
+    globalThis.__queryData = { [key]: rows(true) }
+    const unpricedRow = useLive()
+    assert.equal(unpricedRow.cost, 0.75)
+    assert.notEqual(unpricedRow.costSource, 'recorded')
+
+    // A row that does carry a price still wins over the observed ledger.
+    globalThis.__queryData = { [key]: rows(false) }
+    const pricedRow = useLive()
+    assert.equal(pricedRow.cost, 2.5)
+    assert.equal(pricedRow.costSource, 'recorded')
+  } finally {
+    delete globalThis.__queryData
+    for (const dispose of disposers) dispose()
+    host.state.focusedSessionId.set(null)
+    host.state.focusedStoredSessionId.set(null)
+    host.state.focusedSessionOwner.set(null)
+    host.state.focusedSessionProfile.set('')
+    host.state.focusedUsage.set(null)
+    T.$ledger.set(T.emptyLedger())
+  }
+})
+
+test('an unknown conversation is priced from its live counters instead of showing nothing (issue #14)', () => {
+  // A live stream with a known route, but no conversation bucket for the chat.
+  const catalog = { model: 'A', provider: 'openai', providers: [{ slug: 'openai', pricing: { A: { input: '$5', output: '$25', cache: '$0.5' } } }] }
+  let ledger = T.emptyLedger()
+  ledger = T.applyUsageEvent(ledger, rawFrame(1, 'A', 'openai', { input: 100 }), { profile: 'dev', now: NOW, payload: catalog })
+  ledger = T.applyUsageEvent(ledger, rawFrame(2, 'A', 'openai', { input: 110 }), { profile: 'dev', now: NOW, payload: catalog })
+  assert.deepEqual(ledger.sessions, {})
+  const storage = new Map([['ledger.v2', ledger]])
+  const disposers = []
+  try {
+    plugin.register({
+      storage: { get: (k, fallback) => storage.get(k) ?? fallback, set: (k, v) => storage.set(k, v) },
+      onDispose: fn => disposers.push(fn), onEvent() {}, i18n: { register() {} }, register() {}
+    })
+    host.state.focusedSessionId.set('s')
+    host.state.focusedStoredSessionId.set(null)
+    host.state.focusedSessionOwner.set(null)
+    host.state.focusedSessionProfile.set('dev')
+    host.state.focusedUsage.set({ model: 'A', provider: 'openai', input: 1_000_000, output: 0, prompt: 1_000_000, calls: 1 })
+    // No bucket for this conversation: the live counters are priced, not dropped.
+    const live = useLive()
+    assert.equal(live.cost, 5)
+    assert.notEqual(live.costSource, 'none')
+    assert.equal(live.saved, 0)
+  } finally {
+    for (const dispose of disposers) dispose()
+    host.state.focusedSessionId.set(null)
+    host.state.focusedStoredSessionId.set(null)
+    host.state.focusedSessionOwner.set(null)
+    host.state.focusedSessionProfile.set('')
+    host.state.focusedUsage.set(null)
+    T.$ledger.set(T.emptyLedger())
+  }
 })
 
 test('side pane docks as a tab beside Files (shares the right-sidebar toggle)', () => {
