@@ -29,7 +29,36 @@ cp desktop/plugin.js ~/.hermes/desktop-plugins/token-cost-meter/
 
 Then in the Hermes desktop app: **⌘K → Reload desktop plugins**.
 
-No entry in `config.yaml` is needed — this is a pure front-end plugin.
+The standalone frontend only shows Desktop-observed usage. To enable persisted
+totals, install the full package and run `hermes -p <profile> plugins enable token-cost-meter`
+for the profile you want to view.
+
+### Persisted totals (issue #10)
+
+The authenticated Hermes plugin route `GET /api/plugins/token-cost-meter/usage`
+queries the admitted profile's `state.db` read-only. With `session_id`, it
+returns totals for the session, compression lineage and delegate descendants;
+without it, it summarizes retained model-usage rows across the profile. Rows
+are grouped by model/provider, with cache reads and writes separate. Both paths
+use `session_model_usage` once: cache-warm accounting and live event counters
+are not added on top. Costs are the recorded estimates/amounts and may be partial.
+
+The Desktop queries the backend about every 15 seconds while a consuming view
+is mounted. It scope-checks the response and falls back to the observed view
+when the backend is unavailable. No old ledger records are rewritten. The
+profile lifetime total is separate from the date filters and exports, which
+still represent Desktop-observed events only. Exact historic daily allocation
+requires timestamped per-call records rather than cumulative model-usage rows;
+cross-profile caller attribution requires an explicit execution link.
+
+The pane shows a price from the first of these that has one, never from a
+source that only reports unpriced tokens: the persisted totals, then the
+conversation's ledger bucket, then the live counters priced at their resolved
+rates. A persisted row the gateway could not bill (`cost_status: "unknown"`,
+both cost columns zero) does not suppress the ledger's settled amount, and a
+conversation with no bucket yet is still shown at an estimate instead of no
+price at all. A route with no rate anywhere stays `n/a` — that is a pricing gap,
+not a display gap.
 
 ## How the cost is computed
 
@@ -103,12 +132,36 @@ to check that the snapshot is reproducible.
 
 ## The ledger
 
-Gateway counters are cumulative per live agent. The ledger tracks the ordered
-session stream and starts from zero only at a confirmed agent boundary. A model
-returning later in the same conversation is a new run, not a continuation of
-its old counters. Replays are fenced; ambiguous boundaries or replay gaps can
-leave the ledger incomplete rather than double-counting. Totals are kept for
-400 local calendar days and bucketed by **profile + provider + model**.
+Gateway counters are cumulative per live agent. The ledger serializes events
+and keeps checkpoints by **Desktop connection + runtime session ID**, not by
+the focus-dependent profile fallback. Totals are kept for 400 local calendar
+days and bucketed by **profile + provider + model**.
+
+Conversation totals are scoped to the connection and the durable session ID
+announced by `session.info`. Until that binding is known, increments go only
+to the dated ledger and the conversation's coverage is marked partial once
+it is identified. Focus changes cannot bind a runtime to a different chat.
+Old unscoped conversation buckets remain on disk but are not mixed into
+connection-scoped views, since their originating connection is unknown.
+
+The primary gateway is one identity, not two: frames arrive stamped
+`connectionId: "local"`, while the renderer's owner hint reports that same
+connection as absent, so both sides normalize `"local"` to an empty connection
+before keying a checkpoint or a conversation bucket. A named remote connection
+keeps its own key and never borrows the local buckets. Buckets written by an
+earlier build under the literal `"local"` key are still read, and a conversation
+holding one under each shape is shown as one merged total rather than whichever
+half the lookup happened to find.
+
+An unknown first reading is a baseline only. The ledger counts from zero if
+it observes a raw zero reading or a live, ordered lazy-agent boundary. On the
+same route and replay epoch, a live raw reading stamped with a newer canonical
+execution claim can replace the baseline when both prompt tokens and API calls
+roll back and output does not increase. That reading is not charged; only
+subsequent increments are. A turn stamp alone, a projection, or a replay is
+not reset evidence. Without this evidence the ledger preserves the high-water
+mark and may remain incomplete rather than double-counting. Old profile-keyed
+checkpoints are not reused, and previously booked amounts are not rewritten.
 
 **Costs are settled when recorded.** Each delta is priced at that moment with the
 provider identified by the usage stream, not the selection returned by

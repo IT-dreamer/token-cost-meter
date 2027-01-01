@@ -1,4 +1,4 @@
 name: token-cost-meter
-version: "1.2.0"
+version: "1.2.1"
 description: "Live token usage, model-aware USD estimates and prompt-cache savings in Hermes Desktop, with a persistent local ledger. Uses per-provider public price snapshots and exact publisher references when the serving route has no price."
 author: "AFei"
