@@ -25,8 +25,14 @@
 hermes plugins install token-cost-meter
 ```
 
-然后在桌面应用中到 **Capabilities → Plugins** 打开它的 **Desktop** 开关；如果是手动拷入的文件，
-按 **⌘K → Reload desktop plugins**。无需修改 `config.yaml`——这是纯前端插件。
+然后在桌面应用中到 **Capabilities → Plugins** 打开它的 **Desktop** 开关。要显示持久化会话和累计用量，
+还要在想查看的 profile 中安装完整插件包并启用后端：
+
+```bash
+hermes -p <profile> plugins enable token-cost-meter
+```
+
+单独安装 `plugin.js` 仍可用，但只显示桌面观测到的用量。
 
 想直接从 GitHub 安装最新提交（未经审核的自定义来源）：
 
@@ -48,10 +54,10 @@ hermes plugins install IT-dreamer/token-cost-meter
 
 ## 范围与准确性
 
-- **是估算，不是账单** —— 按公开目录价计算；网关上报的金额优先。
-- **仅限桌面端** —— CLI / TUI 的用量不会进入账本。
-- **无法回溯** —— 只记录安装之后观察到的用量。
-- **纯本地** —— 数据保存在插件自己的存储里，不发起网络请求。
+- **会话累计** —— 包含 Hermes 已持久化的子代理、后台 review 和辅助模型调用；已记录费用可能不完整，不等于账单。
+- **Profile 累计** —— 账本页显示所选 profile 仍保留的用量，包括 Hermes 已记录的 CLI、Bot Chat、Kanban 工作。跨 profile 时切到执行方查看，不自动归到发起者会话。
+- **按日账本和导出** —— 仍只覆盖桌面观测到的用量。累计数据无法精确还原每日分布，所以单独显示，不叠加到按日账本。
+- **按 profile 隔离** —— 后端通过 Hermes 只读该 profile 的用量数据库，不向外部定价服务发送用量。
 
 计价顺序、token 计费、账本细节与费率表刷新：[docs/TECHNICAL.md](docs/TECHNICAL.md)（英文）。
 

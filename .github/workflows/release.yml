@@ -35,7 +35,7 @@ jobs:
         run: |
           name="token-cost-meter-${GITHUB_REF_NAME}"
           mkdir -p "dist/token-cost-meter/scripts"
-          cp -r plugin.yaml desktop docs LICENSE README.md README.zh-CN.md image "dist/token-cost-meter/"
+          cp -r plugin.yaml dashboard desktop docs LICENSE README.md README.zh-CN.md image "dist/token-cost-meter/"
           cp scripts/gen-rates.py scripts/deepseek-pricing.json scripts/priority-platforms.json "dist/token-cost-meter/scripts/"
           (cd dist && zip -qr "${name}.zip" token-cost-meter)
           cp desktop/plugin.js "dist/plugin.js"

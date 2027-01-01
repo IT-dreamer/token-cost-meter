@@ -1589,11 +1589,53 @@ function closeLedger() {
 /* ------------------------------------------------------------------ hooks */
 
 const $none = atom(null)
+const USAGE_FIELDS = ['input', 'output', 'cacheRead', 'cacheWrite', 'calls']
+let usageRest = null
+
+// Persisted counters are an alternative to the observed ledger, never a delta to add to it.
+function persistedBucket(response, profile, sessionId) {
+  if (response?.version !== 1 || response.profile !== profile || response.sessionId !== sessionId ||
+      !Array.isArray(response.rows) || (!response.rows.length && sessionId !== null)) return null
+  const bucket = newBucket({ model: '', profile })
+  const byModel = Object.create(null)
+  for (const row of response.rows) {
+    if (!row || !textId(row.model) || !USAGE_FIELDS.every(key => count(row[key])) ||
+        !Number.isFinite(row.recordedCost) || row.recordedCost < 0 || !count(row.unpricedTokens)) return null
+    const tokens = tokensOf(row)
+    if (row.unpricedTokens > tokens) return null
+    for (const key of USAGE_FIELDS) bucket[key] += row[key]
+    const unpriced = row.unpricedTokens
+    bucket.cost += row.recordedCost
+    bucket.unpricedTokens += unpriced
+    bucket.pricedTokens += tokens - unpriced
+    const model = byModel[row.model] ||= { tokens: 0, cost: 0, priced: 0 }
+    model.tokens += tokens
+    model.cost += row.recordedCost
+    model.priced += tokens - unpriced
+  }
+  return { ...bucket, byModel, models: Object.keys(byModel) }
+}
+
+function usePersistedUsage(sessionId, runtimeId, profile, enabled) {
+  const rest = usageRest
+  const { data, isError, isLoading } = useQuery({
+    queryKey: [ID, 'persisted-usage-v1', profile, runtimeId, sessionId],
+    enabled: !!rest && enabled,
+    queryFn: () => rest(sessionId ? `/usage?session_id=${encodeURIComponent(sessionId)}` : '/usage', { timeoutMs: 8000 }),
+    staleTime: 10000,
+    refetchInterval: 15000,
+    retry: false
+  })
+  return { bucket: rest && enabled && !isError ? persistedBucket(data, profile, sessionId) : null, isLoading }
+}
 
 /** The focused session's live numbers, priced with ITS provider's catalog. */
 function useLive() {
   const sessionId = useValue(host.state.focusedSessionId)
   const storedId = useValue(host.state.focusedStoredSessionId || $none)
+  const focusedProfile = useValue(host.state.focusedSessionProfile || $none)
+  const socketProfile = useValue(host.state.profile || $none)
+  const { bucket: recorded } = usePersistedUsage(storedId || null, sessionId, focusedProfile || socketProfile || 'default', !!storedId)
   const rawUsage = useValue(host.state.focusedUsage)
   const stateModel = useValue(host.state.model)
   const led = useValue($ledger)
@@ -1614,6 +1656,14 @@ function useLive() {
   const resolved = resolveRates({ model, payload, provider, remembered: led.rates })
   const bucket = usage ? readUsage(usage) : null
   const gatewayHit = usage && typeof usage.cache_hit_pct === 'number' ? usage.cache_hit_pct : null
+
+  if (recorded) return {
+    bucket: recorded, cacheHitPct: hitPctOf(recorded), cachePctEstimated: false,
+    cost: recorded.pricedTokens ? recorded.cost : null, costSource: 'recorded',
+    model: model || recorded.models[0], models: recorded.models, byModel: recorded.byModel,
+    provider: provider || null, providerUnknown: !provider,
+    rates: resolved.rates, billing: resolved.billing, saved: null, usage
+  }
 
   // Never replace the conversation total with an unrelated agent or restored
   // snapshot simply because its counters are greater.
@@ -1917,7 +1967,7 @@ function Meter() {
               ]
             }),
             jsx(Section, {
-              hint: live.sinceAt ? t('sinceShort', fmtDate(live.sinceAt)) : null,
+              hint: live.costSource === 'recorded' ? t('recordedSession') : t('observedOnly'),
               title: t('sessionTokens'),
               children: [
                 jsx(Row, { label: t('input'), value: `${approx}${fmtTokens(num(b.input) - num(b.cacheUnknown))}` }, 'i'),
@@ -2002,6 +2052,11 @@ function LedgerPage() {
   const range = useValue($range)
   const storageError = useValue($storageError)
   const { rows, totals } = useSummary(range)
+  const runtimeId = useValue(host.state.focusedSessionId)
+  const focusedProfile = useValue(host.state.focusedSessionProfile || $none)
+  const socketProfile = useValue(host.state.profile || $none)
+  const profile = focusedProfile || socketProfile || 'default'
+  const persisted = usePersistedUsage(null, runtimeId, profile, true)
   const dayCount = Object.keys(led.days).length
 
   const cells = r => {
@@ -2098,6 +2153,9 @@ function LedgerPage() {
           jsx('span', { className: 'text-xs text-(--ui-text-quaternary)', children: t('grandHint') })
         ]
       }),
+      jsx('p', { className: 'text-xs text-(--ui-text-quaternary)', children: persisted.bucket
+        ? t('recordedProfile', profile, fmtTokens(tokensOf(persisted.bucket)))
+        : t(persisted.isLoading ? 'recordedLoading' : 'recordedUnavailable') }),
       jsx('div', {
         className: 'text-xs text-(--ui-text-tertiary)',
         children: led.since ? t('coverage', led.since, dayCount, KEEP_DAYS) : t('coverageNone')
@@ -2193,7 +2251,13 @@ const I18N = {
     exportCsv: 'Export CSV',
     exportFailed: 'Export failed.',
     foreignNote: n => `⚠ ${n} tokens were priced with another provider’s rates — they may not match your route.`,
-    grandHint: 'estimated, settled at record time',
+    grandHint: 'Desktop-observed only · estimated cost',
+    recordedProfile: (profile, tokens) => `${profile} · ${tokens} recorded tokens (all time, including background work)`,
+    recordedUnavailable: 'Persisted profile usage unavailable. Enable the plugin backend for this profile.',
+    recordedLoading: 'Loading persisted profile usage…',
+    recordedSession: 'Recorded · includes delegated and auxiliary work',
+    observedOnly: 'Desktop-observed only',
+    src_recorded: 'Recorded cost (may be partial)',
     hitRate: 'Hit rate',
     idle: 'tokens —',
     input: 'Input',
@@ -2282,7 +2346,13 @@ const I18N = {
     exportCsv: '导出 CSV',
     exportFailed: '导出失败。',
     foreignNote: n => `⚠ 有 ${n} 令牌借用了其他供应商的价格，可能与你的线路不符。`,
-    grandHint: '估算值，记录时结算',
+    grandHint: '仅桌面已观测 · 费用为估算值',
+    recordedProfile: (profile, tokens) => `${profile} · 累计记录 ${tokens} tokens（含后台用量）`,
+    recordedUnavailable: '未获取到累计用量，请确认此 profile 已启用插件后端。',
+    recordedLoading: '正在读取 profile 累计用量…',
+    recordedSession: '持久化记录 · 含子代理和辅助用量',
+    observedOnly: '仅桌面已观测',
+    src_recorded: '已记录费用（可能不完整）',
     hitRate: '命中率',
     idle: '令牌 —',
     input: '输入',
@@ -2337,6 +2407,8 @@ export default {
   description: 'Live token usage and model-aware cost, with a persistent per-day ledger.',
   register(ctx) {
     storage = ctx.storage
+    const rest = typeof ctx.rest === 'function' ? ctx.rest.bind(ctx) : null
+    usageRest = rest
     osApi = ctx.os || null
     const { ledger, migrated } = readStoredLedger(ctx.storage)
     $ledger.set(ledger)
@@ -2345,6 +2417,7 @@ export default {
     ctx.onDispose($range.listen(v => ctx.storage.set('range', v)))
     ctx.onDispose(() => {
       storage = null
+      if (usageRest === rest) usageRest = null
       osApi = null
       chains.clear()
       storedIds.clear()
@@ -2405,6 +2478,7 @@ export const __test = {
   dayKey,
   emptyLedger,
   applyUsageEvent,
+  persistedBucket,
   hitPctOf,
   enqueueEvent,
   eventUsage,

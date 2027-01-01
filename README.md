@@ -25,9 +25,15 @@ Install from the [official Hermes Marketplace](https://hermesagent.com/marketpla
 hermes plugins install token-cost-meter
 ```
 
-Then in the desktop app: enable its **Desktop** switch under **Capabilities → Plugins**,
-or press **⌘K → Reload desktop plugins** if you copied it in by hand. No `config.yaml`
-entry is needed — this is a pure front-end plugin.
+Then enable the **Desktop** switch under **Capabilities → Plugins**. For recorded
+session and profile totals, also enable the backend in each profile you want to view:
+
+```bash
+hermes -p <profile> plugins enable token-cost-meter
+```
+
+Install the full package in that profile if needed. The standalone `plugin.js`
+continues to show Desktop-observed usage only.
 
 Installing the latest commit from GitHub instead of the reviewed catalog version:
 
@@ -51,10 +57,10 @@ the ledger. Use the date filters to review recorded usage by model.
 
 ## Scope & accuracy
 
-- **Estimates, not bills** — public list rates; a cost reported by the gateway always wins.
-- **Desktop only** — CLI/TUI usage never reaches this ledger.
-- **No backfill** — recording starts when the plugin is installed.
-- **Local only** — data stays in the plugin's own storage; no network calls.
+- **Recorded session total** — includes persisted subagents, background review and auxiliary calls. Recorded cost may be partial; it is not an invoice.
+- **Recorded profile total** — the ledger page shows all retained usage for the selected profile, including CLI, Bot Chat and Kanban runs whose usage Hermes persisted. Switch to the executing profile to see its work. It is not charged to the caller's conversation.
+- **Dated ledger and exports** — still cover Desktop-observed usage only. Hermes' cumulative records cannot reconstruct exact per-day usage, so recorded totals are shown separately and never added to the dated ledger.
+- **Profile-scoped** — the backend reads only the active profile's usage database through Hermes; it does not send usage to a pricing service.
 
 Pricing order, token accounting, ledger internals and rate-table refresh:
 [docs/TECHNICAL.md](docs/TECHNICAL.md).

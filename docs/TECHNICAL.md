@@ -29,7 +29,27 @@ cp desktop/plugin.js ~/.hermes/desktop-plugins/token-cost-meter/
 
 Then in the Hermes desktop app: **⌘K → Reload desktop plugins**.
 
-No entry in `config.yaml` is needed — this is a pure front-end plugin.
+The standalone frontend only shows Desktop-observed usage. To enable persisted
+totals, install the full package and run `hermes -p <profile> plugins enable token-cost-meter`
+for the profile you want to view.
+
+### Persisted totals (issue #10)
+
+The authenticated Hermes plugin route `GET /api/plugins/token-cost-meter/usage`
+queries the admitted profile's `state.db` read-only. With `session_id`, it
+returns totals for the session, compression lineage and delegate descendants;
+without it, it summarizes retained model-usage rows across the profile. Rows
+are grouped by model/provider, with cache reads and writes separate. Both paths
+use `session_model_usage` once: cache-warm accounting and live event counters
+are not added on top. Costs are the recorded estimates/amounts and may be partial.
+
+The Desktop queries the backend about every 15 seconds while a consuming view
+is mounted. It scope-checks the response and falls back to the observed view
+when the backend is unavailable. No old ledger records are rewritten. The
+profile lifetime total is separate from the date filters and exports, which
+still represent Desktop-observed events only. Exact historic daily allocation
+requires timestamped per-call records rather than cumulative model-usage rows;
+cross-profile caller attribution requires an explicit execution link.
 
 ## How the cost is computed
 
