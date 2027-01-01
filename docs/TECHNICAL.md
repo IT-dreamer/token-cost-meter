@@ -51,6 +51,15 @@ still represent Desktop-observed events only. Exact historic daily allocation
 requires timestamped per-call records rather than cumulative model-usage rows;
 cross-profile caller attribution requires an explicit execution link.
 
+The pane shows a price from the first of these that has one, never from a
+source that only reports unpriced tokens: the persisted totals, then the
+conversation's ledger bucket, then the live counters priced at their resolved
+rates. A persisted row the gateway could not bill (`cost_status: "unknown"`,
+both cost columns zero) does not suppress the ledger's settled amount, and a
+conversation with no bucket yet is still shown at an estimate instead of no
+price at all. A route with no rate anywhere stays `n/a` — that is a pricing gap,
+not a display gap.
+
 ## How the cost is computed
 
 Rates are resolved in this order, and the pane always tells you which one it
@@ -134,6 +143,15 @@ to the dated ledger and the conversation's coverage is marked partial once
 it is identified. Focus changes cannot bind a runtime to a different chat.
 Old unscoped conversation buckets remain on disk but are not mixed into
 connection-scoped views, since their originating connection is unknown.
+
+The primary gateway is one identity, not two: frames arrive stamped
+`connectionId: "local"`, while the renderer's owner hint reports that same
+connection as absent, so both sides normalize `"local"` to an empty connection
+before keying a checkpoint or a conversation bucket. A named remote connection
+keeps its own key and never borrows the local buckets. Buckets written by an
+earlier build under the literal `"local"` key are still read, and a conversation
+holding one under each shape is shown as one merged total rather than whichever
+half the lookup happened to find.
 
 An unknown first reading is a baseline only. The ledger counts from zero if
 it observes a raw zero reading or a live, ordered lazy-agent boundary. On the
