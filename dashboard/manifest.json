@@ -1,0 +1,6 @@
+{
+  "name": "token-cost-meter",
+  "label": "Token & Cost Meter",
+  "description": "Read-only recorded token totals for the active Hermes profile.",
+  "api": "plugin_api.py"
+}

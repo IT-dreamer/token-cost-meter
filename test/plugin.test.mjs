@@ -29,6 +29,26 @@ const file = join(dir, 'plugin.mjs')
 writeFileSync(file, `${body}\nexport { LedgerPage, writeClipboard }; export const setOsApi = value => { osApi = value }\n`)
 const { __test: T, LedgerPage, writeClipboard, setOsApi } = await import(pathToFileURL(file).href)
 
+test('persisted usage replaces observed counters and rejects a different profile or session', () => {
+  const observed = { input: 100 }
+  const response = { version: 1, profile: 'dev', sessionId: 'chat', rows: [
+    { model: 'main', provider: 'vendor', input: 100, output: 5, cacheRead: 10, cacheWrite: 1, calls: 2, recordedCost: 0, unpricedTokens: 116 },
+    { model: 'worker', provider: 'vendor', input: 30, output: 3, cacheRead: 4, cacheWrite: 2, calls: 1, recordedCost: 0.02, unpricedTokens: 0 }
+  ] }
+  const select = (payload, profile = 'dev', sessionId = 'chat') =>
+    T.persistedBucket?.(payload, profile, sessionId) || observed
+  assert.equal(select(response).input, 130)
+  assert.equal(select(response).cacheRead, 14)
+  assert.equal(select(response).calls, 3)
+  assert.equal(select(response).cost, 0.02)
+  assert.equal(select(response).unpricedTokens, 116)
+  assert.equal(select(response, 'other'), observed)
+  assert.equal(select(response, 'dev', 'another'), observed)
+  assert.equal(select({ ...response, rows: [] }), observed)
+  assert.equal(select({ ...response, sessionId: null, rows: [] }, 'dev', null).input, 0)
+  assert.equal(select({ ...response, rows: [{ ...response.rows[0], input: -1 }] }), observed)
+})
+
 test('clipboard writes through the SDK and never falls back to a private bridge', async () => {
   const writes = []
   const privateWrites = []
